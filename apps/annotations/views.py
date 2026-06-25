@@ -55,6 +55,22 @@ def get_anotacion_visible(request, pk):
     return anotacion
 
 
+class ProyectoAnotacionesView(APIView):
+    permission_classes = [IsAuthenticated]
+
+    def get(self, request, pk):
+        from apps.projects.models import ProyectoGrado
+        proyecto = ProyectoGrado.objects.select_related('estudiante').filter(pk=pk).first()
+        if not proyecto or not puede_ver_proyecto(request.user, proyecto):
+            return Response(status=status.HTTP_404_NOT_FOUND)
+        anotaciones = (
+            Anotacion.objects.filter(version__proyecto=proyecto)
+            .select_related('version', 'autor', 'nota_observacion', 'nota_correccion')
+            .order_by('creado_el')
+        )
+        return Response(AnotacionSerializer(anotaciones, many=True).data)
+
+
 class VersionAnotacionesView(APIView):
     permission_classes = [IsAuthenticated]
 
@@ -63,7 +79,7 @@ class VersionAnotacionesView(APIView):
         if not version:
             return Response(status=status.HTTP_404_NOT_FOUND)
         anotaciones = version.anotaciones.select_related(
-            'autor', 'nota_observacion', 'nota_correccion'
+            'version', 'autor', 'nota_observacion', 'nota_correccion'
         ).order_by('codigo')
         return Response(AnotacionSerializer(anotaciones, many=True).data)
 

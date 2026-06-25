@@ -4,12 +4,18 @@ from apps.annotations.views import (
     AnotacionDetailView,
     AprobarView,
     HistorialView,
+    ProyectoAnotacionesView,
     ReobservarView,
     SubsanarView,
     VersionAnotacionesView,
 )
 
 urlpatterns = [
+    path(
+        'projects/<int:pk>/annotations/',
+        ProyectoAnotacionesView.as_view(),
+        name='project_annotations',
+    ),
     path(
         'versions/<int:pk>/annotations/',
         VersionAnotacionesView.as_view(),

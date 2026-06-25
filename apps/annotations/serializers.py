@@ -26,13 +26,14 @@ class AnotacionEventoSerializer(serializers.ModelSerializer):
 class AnotacionSerializer(serializers.ModelSerializer):
     autor_nombre = serializers.CharField(source='autor.nombre', read_only=True)
     codigo_display = serializers.CharField(read_only=True)
+    version_numero = serializers.IntegerField(source='version.numero_version', read_only=True)
     nota_observacion = NotaComentarioSerializer(read_only=True)
     nota_correccion = NotaComentarioSerializer(read_only=True)
 
     class Meta:
         model = Anotacion
         fields = [
-            'id', 'codigo', 'codigo_display', 'version', 'autor', 'autor_nombre',
+            'id', 'codigo', 'codigo_display', 'version', 'version_numero', 'autor', 'autor_nombre',
             'estado', 'severidad', 'accion_a_realizar', 'accion_realizada',
             'nota_observacion', 'nota_correccion', 'creado_el', 'subsanada_el',
             'corregido_el',
