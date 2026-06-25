@@ -42,6 +42,8 @@ class Usuario(AbstractBaseUser, PermissionsMixin):
     # Flags informativos del perfil (p.ej. "TIEMPO_COMPLETO"); los roles efectivos
     # de tutor/tribunal se derivan de TutorTribunal y de las materias a cargo
     capacidades = models.JSONField(default=list, blank=True)
+    cupos_tutor = models.PositiveIntegerField(default=0)
+    cupos_tribunal = models.PositiveIntegerField(default=0)
 
 
     created_at = models.DateTimeField(auto_now_add=True)

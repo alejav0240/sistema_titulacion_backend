@@ -10,14 +10,23 @@ logger = logging.getLogger(__name__)
 
 class UsuarioSerializer(serializers.ModelSerializer):
     roles_efectivos = serializers.SerializerMethodField()
+    tutorados_activos = serializers.SerializerMethodField()
+    tribunales_activos = serializers.SerializerMethodField()
 
     class Meta:
         model = Usuario
         fields = [
             'id', 'email', 'nombre', 'rol', 'capacidades', 'roles_efectivos',
+            'cupos_tutor', 'cupos_tribunal', 'tutorados_activos', 'tribunales_activos',
             'is_active', 'is_staff', 'created_at', 'updated_at',
         ]
-        read_only_fields = ['id', 'roles_efectivos', 'created_at', 'updated_at']
+        read_only_fields = ['id', 'roles_efectivos', 'tutorados_activos', 'tribunales_activos', 'created_at', 'updated_at']
+
+    def get_tutorados_activos(self, obj):
+        return obj.estudiantes_tutorados.filter(is_active=True, relacion='TUTOR').count()
+
+    def get_tribunales_activos(self, obj):
+        return obj.estudiantes_tutorados.filter(is_active=True, relacion='TRIBUNAL').count()
 
     def get_roles_efectivos(self, obj):
         """Rol principal + roles derivados de asignaciones activas."""
@@ -86,12 +95,14 @@ class UsuarioUpdateSerializer(serializers.ModelSerializer):
 
     class Meta:
         model = Usuario
-        fields = ['email', 'nombre', 'rol', 'capacidades', 'is_active', 'password']
+        fields = ['email', 'nombre', 'rol', 'capacidades', 'cupos_tutor', 'cupos_tribunal', 'is_active', 'password']
         extra_kwargs = {
             'email': {'required': False},
             'nombre': {'required': False},
             'rol': {'required': False},
             'capacidades': {'required': False},
+            'cupos_tutor': {'required': False},
+            'cupos_tribunal': {'required': False},
             'is_active': {'required': False},
         }
 
