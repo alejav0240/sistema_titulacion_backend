@@ -40,15 +40,32 @@ class TutorTribunalListCreateView(APIView):
             )
         serializer = TutorTribunalSerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
+
+        docente = serializer.validated_data['docente']
+        relacion_tipo = serializer.validated_data['relacion']
+
         existente = TutorTribunal.objects.filter(
             estudiante=serializer.validated_data['estudiante'],
-            docente=serializer.validated_data['docente'],
-            relacion=serializer.validated_data['relacion'],
+            docente=docente,
+            relacion=relacion_tipo,
         ).first()
         if existente:
             existente.is_active = True
             existente.save(update_fields=['is_active', 'updated_at'])
             return Response(TutorTribunalSerializer(existente).data)
+
+        # Validar cupo solo al crear una asignación nueva
+        activos = TutorTribunal.objects.filter(
+            docente=docente, relacion=relacion_tipo, is_active=True
+        ).count()
+        cupo = docente.cupos_tutor if relacion_tipo == 'TUTOR' else docente.cupos_tribunal
+        if cupo > 0 and activos >= cupo:
+            return Response(
+                {'detail': f'El docente ya alcanzó su límite de {cupo} '
+                           f'{"tutorados" if relacion_tipo == "TUTOR" else "tribunales"}.'},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
         relacion = serializer.save()
 
         notify(
