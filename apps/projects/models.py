@@ -82,6 +82,7 @@ class ProyectoGrado(models.Model):
         choices=EtapaProyecto.choices,
         default=EtapaProyecto.PROPUESTA
     )
+    motivo_rechazo = models.TextField(blank=True, default='')
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
 

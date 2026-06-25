@@ -230,6 +230,85 @@ class ProyectoGradoDetailView(APIView):
         return Response(ProyectoGradoSerializer(project).data)
 
 
+def _es_docente_de_materia_del_estudiante(user, project):
+    """True si el usuario es docente_a_cargo de alguna materia donde está inscrito el estudiante."""
+    return project.estudiante.materias_inscritas.filter(
+        materia__docente_a_cargo=user
+    ).exists()
+
+
+class ProyectoAprobarPropuestaView(APIView):
+    """Docente de materia aprueba la propuesta inicial del estudiante."""
+
+    permission_classes = [IsAuthenticated]
+
+    def post(self, request, pk):
+        project = ProyectoGrado.objects.select_related('estudiante').filter(pk=pk).first()
+        if not project:
+            return Response(status=status.HTTP_404_NOT_FOUND)
+        if not _es_docente_de_materia_del_estudiante(request.user, project):
+            return Response(
+                {'detail': 'Solo el docente de la materia del estudiante puede aprobar la propuesta.'},
+                status=status.HTTP_403_FORBIDDEN,
+            )
+        if project.etapa != EtapaProyecto.PROPUESTA or project.estado != EstadoProyecto.EN_REVISION:
+            return Response(
+                {'detail': 'Solo se puede aprobar una propuesta en estado EN REVISION.'},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        project.etapa = EtapaProyecto.ANTEPROYECTO
+        project.estado = EstadoProyecto.EN_CURSO
+        project.motivo_rechazo = ''
+        project.save(update_fields=['etapa', 'estado', 'motivo_rechazo', 'updated_at'])
+
+        notify(
+            project.estudiante,
+            f'Tu propuesta "{project.titulo}" fue aprobada por {request.user.nombre}. '
+            f'Ya puedes subir tu primer documento.',
+            titulo='Propuesta aprobada',
+            categoria=CategoriaNotificacion.SISTEMA,
+            link=f'/proyectos/{project.id}',
+            emisor=request.user,
+        )
+        return Response(ProyectoGradoSerializer(project).data)
+
+
+class ProyectoRechazarPropuestaView(APIView):
+    """Docente de materia rechaza la propuesta inicial del estudiante."""
+
+    permission_classes = [IsAuthenticated]
+
+    def post(self, request, pk):
+        project = ProyectoGrado.objects.select_related('estudiante').filter(pk=pk).first()
+        if not project:
+            return Response(status=status.HTTP_404_NOT_FOUND)
+        if not _es_docente_de_materia_del_estudiante(request.user, project):
+            return Response(
+                {'detail': 'Solo el docente de la materia del estudiante puede rechazar la propuesta.'},
+                status=status.HTTP_403_FORBIDDEN,
+            )
+        if project.etapa != EtapaProyecto.PROPUESTA:
+            return Response(
+                {'detail': 'Solo se puede rechazar una propuesta en etapa PROPUESTA.'},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        motivo = request.data.get('motivo', '').strip()
+        project.estado = EstadoProyecto.EN_REVISION
+        project.motivo_rechazo = motivo
+        project.save(update_fields=['estado', 'motivo_rechazo', 'updated_at'])
+
+        notify(
+            project.estudiante,
+            f'Tu propuesta "{project.titulo}" fue rechazada por {request.user.nombre}.'
+            + (f' Motivo: {motivo}' if motivo else ''),
+            titulo='Propuesta rechazada',
+            categoria=CategoriaNotificacion.SISTEMA,
+            link=f'/proyectos/{project.id}',
+            emisor=request.user,
+        )
+        return Response(ProyectoGradoSerializer(project).data)
+
+
 class ProyectoGradoActiveView(APIView):
     permission_classes = [IsAuthenticated]
 

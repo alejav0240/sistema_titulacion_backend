@@ -61,6 +61,7 @@ class ProyectoGradoSerializer(serializers.ModelSerializer):
     estado_revision = serializers.SerializerMethodField()
     observaciones_pendientes = serializers.SerializerMethodField()
     tutor_nombre = serializers.SerializerMethodField()
+    tribunal_nombres = serializers.SerializerMethodField()
 
     defensa = serializers.SerializerMethodField()
 
@@ -68,11 +69,16 @@ class ProyectoGradoSerializer(serializers.ModelSerializer):
         model = ProyectoGrado
         fields = [
             'id', 'codigo', 'titulo', 'descripcion', 'estudiante', 'estudiante_nombre',
-            'estudiante_email', 'estado', 'etapa', 'estado_revision',
-            'ultima_version', 'observaciones_pendientes', 'tutor_nombre',
+            'estudiante_email', 'estado', 'etapa', 'motivo_rechazo', 'estado_revision',
+            'ultima_version', 'observaciones_pendientes', 'tutor_nombre', 'tribunal_nombres',
             'defensa', 'created_at', 'updated_at',
         ]
-        read_only_fields = fields
+        read_only_fields = [
+            'id', 'codigo', 'titulo', 'descripcion', 'estudiante', 'estudiante_nombre',
+            'estudiante_email', 'estado', 'etapa', 'motivo_rechazo', 'estado_revision',
+            'ultima_version', 'observaciones_pendientes', 'tutor_nombre', 'tribunal_nombres',
+            'defensa', 'created_at', 'updated_at',
+        ]
 
     def get_defensa(self, obj):
         try:
@@ -128,6 +134,16 @@ class ProyectoGradoSerializer(serializers.ModelSerializer):
             if rel.relacion == 'TUTOR' and rel.is_active:
                 return rel.docente.nombre
         return None
+
+    def get_tribunal_nombres(self, obj):
+        tutores = getattr(obj.estudiante, '_tutores_prefetch', None)
+        if tutores is None:
+            return list(
+                obj.estudiante.tutores_asignados.filter(
+                    relacion='TRIBUNAL', is_active=True
+                ).select_related('docente').values_list('docente__nombre', flat=True)
+            )
+        return [rel.docente.nombre for rel in tutores if rel.relacion == 'TRIBUNAL' and rel.is_active]
 
 
 class ProyectoGradoUpdateSerializer(serializers.ModelSerializer):
