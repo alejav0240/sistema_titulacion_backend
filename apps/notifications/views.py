@@ -95,6 +95,9 @@ class EnviarNotificacionView(APIView):
             )
             for usuario in destinatarios
         ]
+        from apps.audit.services import registrar
+        registrar(request.user, 'NOTIFICAR', 'notificacion',
+                  f"Notificación \"{data['titulo']}\" enviada a {len(creadas)} usuarios")
         return Response(
             {'enviadas': len(creadas)}, status=status.HTTP_201_CREATED
         )
