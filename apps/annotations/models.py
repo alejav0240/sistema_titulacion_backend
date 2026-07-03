@@ -6,6 +6,7 @@ from apps.projects.models import Version
 class EstadoAnotacion(models.TextChoices):
     PENDIENTE = 'PENDIENTE'
     SUBSANADA = 'SUBSANADA'
+    APELADA = 'APELADA'
     APROBADA = 'APROBADA'
 
 
@@ -17,6 +18,7 @@ class Severidad(models.TextChoices):
 class TipoEvento(models.TextChoices):
     CREACION = 'CREACION'
     SUBSANACION = 'SUBSANACION'
+    APELACION = 'APELACION'
     APROBACION = 'APROBACION'
     REOBSERVACION = 'REOBSERVACION'
 
@@ -24,10 +26,10 @@ class TipoEvento(models.TextChoices):
 class NotaComentario(models.Model):
     pagina = models.IntegerField()
     # Coordenadas normalizadas (0-1) relativas al tamaño de la página del PDF
-    x = models.DecimalField(max_digits=10, decimal_places=6)
-    y = models.DecimalField(max_digits=10, decimal_places=6)
-    ancho = models.DecimalField(max_digits=10, decimal_places=6)
-    alto = models.DecimalField(max_digits=10, decimal_places=6)
+    x = models.DecimalField(max_digits=12, decimal_places=6)
+    y = models.DecimalField(max_digits=12, decimal_places=6)
+    ancho = models.DecimalField(max_digits=12, decimal_places=6)
+    alto = models.DecimalField(max_digits=12, decimal_places=6)
     comentario = models.TextField()
 
     class Meta:
@@ -74,6 +76,15 @@ class Anotacion(models.Model):
         null=True,
         blank=True,
         related_name='anotaciones_correccion'
+    )
+    # Versión sobre la que se dibujó la corrección: siempre una versión
+    # posterior a `version` (nunca la misma). Nula hasta que se subsana.
+    version_correccion = models.ForeignKey(
+        Version,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name='correcciones_aqui'
     )
     accion_realizada = models.CharField(max_length=255, blank=True)
     creado_el = models.DateTimeField(auto_now_add=True)

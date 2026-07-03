@@ -35,25 +35,23 @@ class AnotacionSerializer(serializers.ModelSerializer):
         fields = [
             'id', 'codigo', 'codigo_display', 'version', 'version_numero', 'autor', 'autor_nombre',
             'estado', 'severidad', 'accion_a_realizar', 'accion_realizada',
-            'nota_observacion', 'nota_correccion', 'creado_el', 'subsanada_el',
-            'corregido_el',
+            'nota_observacion', 'nota_correccion', 'version_correccion', 'creado_el',
+            'subsanada_el', 'corregido_el',
         ]
         read_only_fields = fields
 
 
 class AnotacionCreateSerializer(serializers.Serializer):
     pagina = serializers.IntegerField(min_value=1)
-    x = serializers.DecimalField(max_digits=10, decimal_places=6)
-    y = serializers.DecimalField(max_digits=10, decimal_places=6)
-    ancho = serializers.DecimalField(max_digits=10, decimal_places=6)
-    alto = serializers.DecimalField(max_digits=10, decimal_places=6)
+    x = serializers.DecimalField(max_digits=12, decimal_places=6)
+    y = serializers.DecimalField(max_digits=12, decimal_places=6)
+    ancho = serializers.DecimalField(max_digits=12, decimal_places=6)
+    alto = serializers.DecimalField(max_digits=12, decimal_places=6)
     comentario = serializers.CharField()
     severidad = serializers.ChoiceField(
         choices=Severidad.choices, default=Severidad.SUGERENCIA
     )
-    accion_a_realizar = serializers.CharField(
-        max_length=255, required=False, allow_blank=True, default=''
-    )
+    accion_a_realizar = serializers.CharField(max_length=255)
 
 
 class AnotacionUpdateSerializer(serializers.Serializer):
@@ -67,10 +65,10 @@ class AnotacionUpdateSerializer(serializers.Serializer):
 class SubsanarSerializer(serializers.Serializer):
     comentario = serializers.CharField()
     pagina = serializers.IntegerField(min_value=1, required=False)
-    x = serializers.DecimalField(max_digits=10, decimal_places=6, required=False)
-    y = serializers.DecimalField(max_digits=10, decimal_places=6, required=False)
-    ancho = serializers.DecimalField(max_digits=10, decimal_places=6, required=False)
-    alto = serializers.DecimalField(max_digits=10, decimal_places=6, required=False)
+    x = serializers.DecimalField(max_digits=12, decimal_places=6, required=False)
+    y = serializers.DecimalField(max_digits=12, decimal_places=6, required=False)
+    ancho = serializers.DecimalField(max_digits=12, decimal_places=6, required=False)
+    alto = serializers.DecimalField(max_digits=12, decimal_places=6, required=False)
 
 
 class FeedbackSerializer(serializers.Serializer):

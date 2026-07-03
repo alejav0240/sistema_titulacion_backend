@@ -20,6 +20,7 @@ from apps.annotations.serializers import (
     FeedbackSerializer,
     SubsanarSerializer,
 )
+from apps.audit.services import registrar
 from apps.notifications.models import CategoriaNotificacion, Prioridad
 from apps.notifications.services import notify
 from apps.projects.models import Version
@@ -121,6 +122,9 @@ class VersionAnotacionesView(APIView):
                 tipo=TipoEvento.CREACION,
                 texto=data['comentario'],
             )
+        registrar(request.user, 'CREAR', 'anotacion',
+                  f'Observación {anotacion.codigo_display} creada en V{version.numero_version}',
+                  entidad_id=anotacion.id, proyecto=version.proyecto)
 
         notify(
             version.proyecto.estudiante,
@@ -207,6 +211,16 @@ class SubsanarView(APIView):
                 {'detail': 'La observación ya fue aprobada.'},
                 status=status.HTTP_400_BAD_REQUEST,
             )
+        # La corrección siempre se dibuja en una versión POSTERIOR a la de la
+        # observación, nunca sobre el mismo documento donde se anotó.
+        ultima = anotacion.version.proyecto.versiones.order_by('-numero_version').first()
+        if not ultima or ultima.id == anotacion.version_id:
+            return Response(
+                {'detail': 'Sube una nueva versión del documento antes de subsanar '
+                           'esta observación.',
+                 'code': 'FALTA_VERSION_NUEVA'},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
 
         serializer = SubsanarSerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
@@ -224,6 +238,7 @@ class SubsanarView(APIView):
                     comentario=data['comentario'],
                 )
                 anotacion.nota_correccion = nota
+                anotacion.version_correccion = ultima
             anotacion.accion_realizada = data['comentario'][:255]
             anotacion.estado = EstadoAnotacion.SUBSANADA
             anotacion.subsanada_el = timezone.now()
@@ -234,6 +249,9 @@ class SubsanarView(APIView):
                 tipo=TipoEvento.SUBSANACION,
                 texto=data['comentario'],
             )
+        registrar(request.user, 'SUBSANAR', 'anotacion',
+                  f'Observación {anotacion.codigo_display} subsanada',
+                  entidad_id=anotacion.id, proyecto=anotacion.version.proyecto)
 
         notify(
             anotacion.autor,
@@ -242,7 +260,7 @@ class SubsanarView(APIView):
             f"\"{anotacion.version.proyecto.titulo}\".",
             titulo='Observación subsanada',
             categoria=CategoriaNotificacion.OBSERVACION,
-            link=f"/revision/{anotacion.version_id}",
+            link=f"/revision/{ultima.id}",
             emisor=request.user,
         )
 
@@ -256,14 +274,14 @@ class AprobarView(APIView):
         anotacion = get_anotacion_visible(request, pk)
         if not anotacion:
             return Response(status=status.HTTP_404_NOT_FOUND)
-        if not es_revisor_de(request.user, anotacion.version.proyecto):
+        if anotacion.autor_id != request.user.id:
             return Response(
-                {'detail': 'No tienes permisos para aprobar esta observación.'},
+                {'detail': 'Solo el autor de la observación puede aprobarla.'},
                 status=status.HTTP_403_FORBIDDEN,
             )
-        if anotacion.estado != EstadoAnotacion.SUBSANADA:
+        if anotacion.estado not in (EstadoAnotacion.SUBSANADA, EstadoAnotacion.APELADA):
             return Response(
-                {'detail': 'Solo se pueden aprobar observaciones subsanadas.'},
+                {'detail': 'Solo se pueden aprobar observaciones subsanadas o apeladas.'},
                 status=status.HTTP_400_BAD_REQUEST,
             )
 
@@ -280,6 +298,9 @@ class AprobarView(APIView):
                 tipo=TipoEvento.APROBACION,
                 texto=serializer.validated_data.get('feedback', ''),
             )
+        registrar(request.user, 'APROBAR', 'anotacion',
+                  f'Corrección de {anotacion.codigo_display} aprobada',
+                  entidad_id=anotacion.id, proyecto=anotacion.version.proyecto)
 
         notify(
             anotacion.version.proyecto.estudiante,
@@ -301,14 +322,14 @@ class ReobservarView(APIView):
         anotacion = get_anotacion_visible(request, pk)
         if not anotacion:
             return Response(status=status.HTTP_404_NOT_FOUND)
-        if not es_revisor_de(request.user, anotacion.version.proyecto):
+        if anotacion.autor_id != request.user.id:
             return Response(
-                {'detail': 'No tienes permisos para reobservar.'},
+                {'detail': 'Solo el autor de la observación puede reobservarla.'},
                 status=status.HTTP_403_FORBIDDEN,
             )
-        if anotacion.estado != EstadoAnotacion.SUBSANADA:
+        if anotacion.estado not in (EstadoAnotacion.SUBSANADA, EstadoAnotacion.APELADA):
             return Response(
-                {'detail': 'Solo se pueden reobservar observaciones subsanadas.'},
+                {'detail': 'Solo se pueden reobservar observaciones subsanadas o apeladas.'},
                 status=status.HTTP_400_BAD_REQUEST,
             )
 
@@ -325,6 +346,9 @@ class ReobservarView(APIView):
                 tipo=TipoEvento.REOBSERVACION,
                 texto=serializer.validated_data.get('feedback', ''),
             )
+        registrar(request.user, 'REOBSERVAR', 'anotacion',
+                  f'Observación {anotacion.codigo_display} reabierta',
+                  entidad_id=anotacion.id, proyecto=anotacion.version.proyecto)
 
         notify(
             anotacion.version.proyecto.estudiante,
@@ -338,6 +362,130 @@ class ReobservarView(APIView):
         )
 
         return Response(AnotacionSerializer(anotacion).data)
+
+
+class ApelarView(APIView):
+    """El estudiante apela una observación con un comentario, sin dibujar ni
+    subir nueva versión. Válida también para versiones antiguas."""
+
+    permission_classes = [IsAuthenticated]
+
+    def post(self, request, pk):
+        anotacion = get_anotacion_visible(request, pk)
+        if not anotacion:
+            return Response(status=status.HTTP_404_NOT_FOUND)
+        if anotacion.version.proyecto.estudiante_id != request.user.id:
+            return Response(
+                {'detail': 'Solo el estudiante dueño puede apelar.'},
+                status=status.HTTP_403_FORBIDDEN,
+            )
+        if anotacion.estado == EstadoAnotacion.APROBADA:
+            return Response(
+                {'detail': 'La observación ya fue aprobada.'},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        texto = (request.data.get('texto') or '').strip()
+        if not texto:
+            return Response(
+                {'detail': 'La apelación requiere un comentario.'},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        with transaction.atomic():
+            anotacion.accion_realizada = texto[:255]
+            anotacion.estado = EstadoAnotacion.APELADA
+            anotacion.subsanada_el = timezone.now()
+            anotacion.save()
+            AnotacionEvento.objects.create(
+                anotacion=anotacion,
+                autor=request.user,
+                tipo=TipoEvento.APELACION,
+                texto=texto,
+            )
+        registrar(request.user, 'APELAR', 'anotacion',
+                  f'Observación {anotacion.codigo_display} apelada',
+                  entidad_id=anotacion.id, proyecto=anotacion.version.proyecto)
+
+        notify(
+            anotacion.autor,
+            f"{request.user.nombre} apeló la observación "
+            f"{anotacion.codigo_display} de "
+            f"\"{anotacion.version.proyecto.titulo}\".",
+            titulo='Observación apelada',
+            categoria=CategoriaNotificacion.OBSERVACION,
+            link=f"/revision/{anotacion.version_id}",
+            emisor=request.user,
+        )
+
+        return Response(AnotacionSerializer(anotacion).data)
+
+
+class AprobarMasivoView(APIView):
+    """Aprueba en lote observaciones propias en estado SUBSANADA o APELADA."""
+
+    permission_classes = [IsAuthenticated]
+
+    def post(self, request):
+        ids = request.data.get('ids') or []
+        if not isinstance(ids, list) or not ids:
+            return Response(
+                {'detail': 'Se requiere una lista de ids.'},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        anotaciones = list(
+            Anotacion.objects.select_related('version__proyecto__estudiante', 'autor')
+            .filter(pk__in=ids)
+        )
+        if len(anotaciones) != len(set(ids)):
+            return Response(
+                {'detail': 'Alguna observación no existe.'},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        for anotacion in anotaciones:
+            if anotacion.autor_id != request.user.id:
+                return Response(
+                    {'detail': f'{anotacion.codigo_display}: solo el autor puede aprobarla.'},
+                    status=status.HTTP_403_FORBIDDEN,
+                )
+            if anotacion.estado not in (EstadoAnotacion.SUBSANADA, EstadoAnotacion.APELADA):
+                return Response(
+                    {'detail': f'{anotacion.codigo_display}: no está subsanada ni apelada.'},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+
+        with transaction.atomic():
+            ahora = timezone.now()
+            for anotacion in anotaciones:
+                anotacion.estado = EstadoAnotacion.APROBADA
+                anotacion.corregido_el = ahora
+                anotacion.save(update_fields=['estado', 'corregido_el'])
+                AnotacionEvento.objects.create(
+                    anotacion=anotacion,
+                    autor=request.user,
+                    tipo=TipoEvento.APROBACION,
+                    texto='Aprobación masiva',
+                )
+
+        for anotacion in anotaciones:
+            registrar(request.user, 'APROBAR', 'anotacion',
+                      f'Corrección de {anotacion.codigo_display} aprobada (masivo)',
+                      entidad_id=anotacion.id, proyecto=anotacion.version.proyecto)
+
+        estudiantes = {a.version.proyecto.estudiante for a in anotaciones}
+        for estudiante in estudiantes:
+            codigos = ', '.join(
+                a.codigo_display for a in anotaciones
+                if a.version.proyecto.estudiante_id == estudiante.id
+            )
+            notify(
+                estudiante,
+                f"{request.user.nombre} aprobó las correcciones: {codigos}.",
+                titulo='Correcciones aprobadas',
+                categoria=CategoriaNotificacion.OBSERVACION,
+                emisor=request.user,
+            )
+
+        return Response({'aprobadas': len(anotaciones)})
 
 
 class HistorialView(APIView):
