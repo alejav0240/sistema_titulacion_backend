@@ -8,6 +8,7 @@ from rest_framework.views import APIView
 
 from apps.academic.models import EstudiantesMateria, Materia
 from apps.annotations.models import Anotacion, AnotacionEvento, EstadoAnotacion
+from apps.audit.views import logs_para
 from apps.annotations.serializers import AnotacionSerializer
 from apps.projects.models import (
     EstadoProyecto,
@@ -44,6 +45,22 @@ def proximos_eventos(user, limit=4):
     return CronogramaSerializer(qs[:limit], many=True).data
 
 
+
+
+def actividad_reciente(user, limit=6):
+    """Actividad desde el log global, ya filtrada por visibilidad del rol."""
+    return [
+        {
+            'tipo': log.accion,
+            'autor': log.actor.nombre if log.actor else 'Sistema',
+            'proyecto': log.descripcion,
+            'version_id': None,
+            'created_at': log.creado_el,
+        }
+        for log in logs_para(user)[:limit]
+    ]
+
+
 class StudentDashboardView(APIView):
     permission_classes = [IsEstudiante]
 
@@ -74,6 +91,7 @@ class StudentDashboardView(APIView):
             'versiones': [],
             'observaciones': [],
             'proximos_eventos': proximos_eventos(request.user),
+            'actividad': actividad_reciente(request.user),
         }
 
         if proyecto:
@@ -167,25 +185,8 @@ class TeacherDashboardView(APIView):
             dia = (hace_7 + timedelta(days=offset)).date()
             revisiones_por_dia.append({'dia': dia, 'total': conteos.get(dia, 0)})
 
-        # Actividad reciente sobre proyectos relacionados
-        ids_relacionados = set(tutorados_ids) | set(tribunal_ids) | set(ids_materia)
-        eventos = (
-            AnotacionEvento.objects.filter(
-                anotacion__version__proyecto__estudiante_id__in=ids_relacionados
-            )
-            .select_related('autor', 'anotacion__version__proyecto')
-            .order_by('-created_at')[:6]
-        )
-        actividad = [
-            {
-                'tipo': e.tipo,
-                'autor': e.autor.nombre if e.autor else None,
-                'proyecto': e.anotacion.version.proyecto.titulo,
-                'version_id': e.anotacion.version_id,
-                'created_at': e.created_at,
-            }
-            for e in eventos
-        ]
+        # Actividad reciente desde el log global (filtrada por rol)
+        actividad = actividad_reciente(user)
 
         return Response({
             'tutorias': proyectos_de(tutorados_ids),
@@ -284,21 +285,8 @@ class DirectorDashboardView(APIView):
             .count()
         )
 
-        # Actividad reciente global
-        eventos = (
-            AnotacionEvento.objects.select_related(
-                'autor', 'anotacion__version__proyecto'
-            ).order_by('-created_at')[:5]
-        )
-        actividad_reciente = [
-            {
-                'tipo': e.tipo,
-                'autor': e.autor.nombre if e.autor else None,
-                'proyecto': e.anotacion.version.proyecto.titulo,
-                'created_at': e.created_at,
-            }
-            for e in eventos
-        ]
+        # Actividad reciente global desde el log de auditoría
+        actividad = actividad_reciente(request.user, limit=5)
 
         return Response({
             'kpis': {
@@ -315,5 +303,5 @@ class DirectorDashboardView(APIView):
             'carga_docente': carga,
             'alertas': {'proyectos_en_riesgo': en_riesgo},
             'vencimientos': proximos_eventos(request.user, limit=3),
-            'actividad_reciente': actividad_reciente,
+            'actividad_reciente': actividad,
         })
