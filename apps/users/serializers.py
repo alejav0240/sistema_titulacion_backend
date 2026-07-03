@@ -106,6 +106,24 @@ class UsuarioUpdateSerializer(serializers.ModelSerializer):
             'is_active': {'required': False},
         }
 
+    def validate(self, attrs):
+        if self.instance:
+            from apps.relationships.models import TutorTribunal
+
+            for campo, tipo in (('cupos_tutor', 'TUTOR'), ('cupos_tribunal', 'TRIBUNAL')):
+                nuevo_cupo = attrs.get(campo)
+                if nuevo_cupo is None:
+                    continue
+                activos = TutorTribunal.objects.filter(
+                    docente=self.instance, relacion=tipo, is_active=True
+                ).count()
+                if nuevo_cupo < activos:
+                    raise serializers.ValidationError({
+                        campo: f'No se puede bajar de {activos}: ya tiene {activos} '
+                               f'{"tutorados" if tipo == "TUTOR" else "tribunales"} asignados.'
+                    })
+        return attrs
+
     def update(self, instance, validated_data):
         password = validated_data.pop('password', None)
         if password:
@@ -133,9 +151,14 @@ class UsuarioImportSerializer(serializers.Serializer):
             try:
                 email = row.get('email', '').strip()
                 nombre = row.get('nombre', '').strip()
-                rol = row.get('rol', '').strip().upper()
+                # CSV de docentes: nombre,email,cupostutor,cupostribunal (rol opcional)
+                rol = row.get('rol', '').strip().upper() or Rol.DOCENTE
 
-                if not email or not nombre or not rol:
+                def _cupo(key):
+                    valor = (row.get(key) or '0').strip()
+                    return int(valor) if valor.isdigit() else 0
+
+                if not email or not nombre:
                     results['errors'].append({'row': i, 'error': 'Campos obligatorios faltantes'})
                     continue
 
@@ -152,6 +175,8 @@ class UsuarioImportSerializer(serializers.Serializer):
                     email=email,
                     nombre=nombre,
                     rol=rol,
+                    cupos_tutor=_cupo('cupostutor'),
+                    cupos_tribunal=_cupo('cupostribunal'),
                 )
                 user.set_password(password)
                 user.save()

@@ -17,6 +17,7 @@ from rest_framework.parsers import MultiPartParser
 from rest_framework.throttling import ScopedRateThrottle
 from rest_framework.views import APIView
 
+from apps.audit.services import registrar
 from apps.users.models import Usuario
 from apps.users.permissions import IsDirectorOrDTC, IsAuthenticated
 from apps.users.serializers import UsuarioSerializer, UsuarioCreateSerializer, UsuarioUpdateSerializer, UsuarioImportSerializer
@@ -31,10 +32,16 @@ class UsuarioViewSet(viewsets.ModelViewSet):
         queryset = Usuario.objects.all().order_by('-created_at')
         rol = self.request.query_params.get('rol')
         estado = self.request.query_params.get('estado')
-        busqueda = self.request.query_params.get('search')
+        busqueda = (self.request.query_params.get('search') or '').strip()
 
         if rol:
             queryset = queryset.filter(rol=rol)
+        roles = self.request.query_params.get('roles')
+        if roles:
+            queryset = queryset.filter(rol__in=roles.split(','))
+        exclude_rol = self.request.query_params.get('exclude_rol')
+        if exclude_rol:
+            queryset = queryset.exclude(rol=exclude_rol)
         if estado:
             queryset = queryset.filter(is_active=(estado == 'activo'))
         if busqueda:
@@ -58,11 +65,24 @@ class UsuarioViewSet(viewsets.ModelViewSet):
             return UsuarioImportSerializer
         return UsuarioSerializer
 
+    def perform_create(self, serializer):
+        usuario = serializer.save()
+        registrar(self.request.user, 'CREAR', 'usuario',
+                  f'Usuario {usuario.email} creado ({usuario.rol})', entidad_id=usuario.id)
+
+    def perform_update(self, serializer):
+        usuario = serializer.save()
+        registrar(self.request.user, 'EDITAR', 'usuario',
+                  f'Usuario {usuario.email} editado', entidad_id=usuario.id)
+
     @action(detail=False, methods=['post'], parser_classes=[MultiPartParser])
     def import_users(self, request):
         serializer = self.get_serializer(data=request.data)
         serializer.is_valid(raise_exception=True)
         results = serializer.process_csv(request.data['file'])
+        if results.get('created'):
+            registrar(request.user, 'IMPORTAR', 'usuario',
+                      f"{len(results['created'])} docentes importados por CSV")
         return Response(results, status=status.HTTP_201_CREATED)
 
 class MeView(APIView):
