@@ -51,6 +51,7 @@ INSTALLED_APPS = [
     'apps.schedules',
     'apps.relationships',
     'apps.reports',
+    'apps.audit',
 ]
 
 REST_FRAMEWORK={
@@ -122,11 +123,13 @@ WSGI_APPLICATION = 'config.wsgi.application'
 DATABASES = {
     'default': {
         'ENGINE': 'django.db.backends.postgresql',
-        'NAME': os.getenv('DB_NAME'),  # o nombre de tu DB
+        'NAME': os.getenv('DB_NAME'),
         'USER': os.getenv('DB_USER'),
         'PASSWORD': os.getenv('DB_PASSWORD'),
         'HOST': os.getenv('DB_HOST'),
         'PORT': os.getenv('DB_PORT'),
+        'CONN_MAX_AGE': 60,
+        'CONN_HEALTH_CHECKS': True,
     }
 }
 

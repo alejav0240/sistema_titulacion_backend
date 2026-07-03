@@ -31,6 +31,7 @@ urlpatterns = [
     path('api/', include('apps.schedules.urls')),
     path('api/', include('apps.academic.urls')),
     path('api/', include('apps.reports.urls')),
+    path('api/', include('apps.audit.urls')),
 
     # JWT (pa las cookies)
     path('api/login/', CookieTokenObtainPairView.as_view(), name='token_obtain_pair'),
