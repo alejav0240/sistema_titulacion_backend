@@ -19,13 +19,14 @@ class VersionSerializer(serializers.ModelSerializer):
     revisada_por_nombre = serializers.CharField(
         source='revisada_por.nombre', read_only=True, default=None
     )
+    revisiones = serializers.SerializerMethodField()
 
     class Meta:
         model = Version
         fields = [
             'id', 'proyecto', 'proyecto_titulo', 'estudiante_nombre',
             'numero_version', 'url_pdf', 'nombre_archivo', 'estado',
-            'revisada_por_nombre', 'revisada_el',
+            'revisada_por_nombre', 'revisada_el', 'revisiones',
             'anotaciones_pendientes', 'anotaciones_total', 'created_at',
         ]
         read_only_fields = fields
@@ -35,6 +36,18 @@ class VersionSerializer(serializers.ModelSerializer):
 
     def get_anotaciones_total(self, obj):
         return len(obj.anotaciones.all())
+
+    def get_revisiones(self, obj):
+        return [
+            {
+                'revisor_id': r.revisor_id,
+                'revisor_nombre': r.revisor.nombre,
+                'rol_revision': r.rol_revision,
+                'estado': r.estado,
+                'actualizado_el': r.actualizado_el,
+            }
+            for r in obj.revisiones.all()
+        ]
 
 
 class VersionCreateSerializer(serializers.Serializer):
@@ -69,16 +82,11 @@ class ProyectoGradoSerializer(serializers.ModelSerializer):
         model = ProyectoGrado
         fields = [
             'id', 'codigo', 'titulo', 'descripcion', 'estudiante', 'estudiante_nombre',
-            'estudiante_email', 'estado', 'etapa', 'motivo_rechazo', 'estado_revision',
-            'ultima_version', 'observaciones_pendientes', 'tutor_nombre', 'tribunal_nombres',
-            'defensa', 'created_at', 'updated_at',
+            'estudiante_email', 'estado', 'etapa', 'estado_aprobacion', 'motivo_rechazo',
+            'estado_revision', 'ultima_version', 'observaciones_pendientes', 'tutor_nombre',
+            'tribunal_nombres', 'defensa', 'created_at', 'updated_at',
         ]
-        read_only_fields = [
-            'id', 'codigo', 'titulo', 'descripcion', 'estudiante', 'estudiante_nombre',
-            'estudiante_email', 'estado', 'etapa', 'motivo_rechazo', 'estado_revision',
-            'ultima_version', 'observaciones_pendientes', 'tutor_nombre', 'tribunal_nombres',
-            'defensa', 'created_at', 'updated_at',
-        ]
+        read_only_fields = fields
 
     def get_defensa(self, obj):
         try:

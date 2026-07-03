@@ -12,18 +12,22 @@ from rest_framework.pagination import PageNumberPagination
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
+from apps.audit.services import registrar
 from apps.notifications.models import CategoriaNotificacion, Prioridad
 from apps.notifications.services import notify, notify_many, revisores_de
 from apps.projects.models import (
     Defensa,
     ETAPAS_ORDEN,
+    EstadoAprobacion,
     EstadoDefensa,
     EstadoProyecto,
+    EstadoRevision,
     EstadoVersion,
     EtapaProyecto,
     ProyectoGrado,
     ResultadoDefensa,
     Version,
+    VersionRevision,
     is_direct_pdf_url,
 )
 from apps.projects.serializers import (
@@ -46,6 +50,38 @@ from apps.users.permissions import (
 
 
 logger = logging.getLogger(__name__)
+
+
+def crear_revisiones_para(version):
+    """Crea una VersionRevision PENDIENTE por cada tutor/tribunal activo del estudiante."""
+    relaciones = TutorTribunal.objects.filter(
+        estudiante=version.proyecto.estudiante, is_active=True
+    ).select_related('docente')
+    VersionRevision.objects.bulk_create(
+        [
+            VersionRevision(
+                version=version, revisor=r.docente, rol_revision=r.relacion
+            )
+            for r in relaciones
+        ],
+        ignore_conflicts=True,
+    )
+
+
+def recalcular_estado_version(version):
+    """Estado agregado: observada si alguno observa, aprobada si TODOS aprueban."""
+    revisiones = list(version.revisiones.all())
+    if not revisiones:
+        return
+    if any(r.estado == EstadoRevision.OBSERVADO for r in revisiones):
+        nuevo = EstadoVersion.OBSERVADO
+    elif all(r.estado == EstadoRevision.APROBADO for r in revisiones):
+        nuevo = EstadoVersion.APROBADO
+    else:
+        nuevo = EstadoVersion.EN_REVISION
+    if version.estado != nuevo:
+        version.estado = nuevo
+        version.save(update_fields=['estado'])
 
 
 def get_active_project(user):
@@ -97,7 +133,7 @@ class ProyectoGradoListCreateView(APIView):
     def get(self, request):
         qs = proyectos_para(request.user).order_by('-updated_at')
 
-        search = request.query_params.get('search')
+        search = (request.query_params.get('search') or '').strip()
         if search:
             qs = qs.filter(
                 Q(titulo__icontains=search)
@@ -107,6 +143,19 @@ class ProyectoGradoListCreateView(APIView):
         etapa = request.query_params.get('etapa')
         if etapa:
             qs = qs.filter(etapa=etapa)
+        estado_aprobacion = request.query_params.get('estado_aprobacion')
+        if estado_aprobacion:
+            qs = qs.filter(estado_aprobacion=estado_aprobacion)
+        elif request.query_params.get('include_rechazados') != '1':
+            qs = qs.exclude(estado_aprobacion=EstadoAprobacion.RECHAZADO)
+        # Proyectos donde soy tutor o tribunal (secciones Tutorados/Tribunados)
+        como = request.query_params.get('como')
+        if como in ('tutor', 'tribunal'):
+            qs = qs.filter(
+                estudiante__tutores_asignados__docente=request.user,
+                estudiante__tutores_asignados__relacion=como.upper(),
+                estudiante__tutores_asignados__is_active=True,
+            ).distinct()
         tutor = request.query_params.get('tutor')
         if tutor:
             qs = qs.filter(
@@ -147,9 +196,13 @@ class ProyectoGradoListCreateView(APIView):
         serializer.is_valid(raise_exception=True)
 
         with transaction.atomic():
-            if get_active_project(request.user):
+            vigente = ProyectoGrado.objects.filter(
+                estudiante=request.user,
+                estado_aprobacion__in=[EstadoAprobacion.PENDIENTE, EstadoAprobacion.APROBADO],
+            ).exclude(estado=EstadoProyecto.CONCLUIDO).exists()
+            if vigente:
                 return Response(
-                    {'detail': 'Ya tienes un proyecto activo registrado.'},
+                    {'detail': 'Ya tienes un proyecto vigente. Solo puedes registrar una nueva propuesta si la anterior fue rechazada.'},
                     status=status.HTTP_400_BAD_REQUEST,
                 )
 
@@ -159,6 +212,9 @@ class ProyectoGradoListCreateView(APIView):
                 estudiante=request.user,
                 estado=EstadoProyecto.EN_REVISION,
             )
+        registrar(request.user, 'CREAR', 'proyecto',
+                  f'Propuesta "{project.titulo}" registrada',
+                  entidad_id=project.id, proyecto=project)
 
         return Response(
             ProyectoGradoSerializer(project).data,
@@ -251,15 +307,19 @@ class ProyectoAprobarPropuestaView(APIView):
                 {'detail': 'Solo el docente de la materia del estudiante puede aprobar la propuesta.'},
                 status=status.HTTP_403_FORBIDDEN,
             )
-        if project.etapa != EtapaProyecto.PROPUESTA or project.estado != EstadoProyecto.EN_REVISION:
+        if project.estado_aprobacion != EstadoAprobacion.PENDIENTE:
             return Response(
-                {'detail': 'Solo se puede aprobar una propuesta en estado EN REVISION.'},
+                {'detail': 'Solo se puede aprobar una propuesta pendiente.'},
                 status=status.HTTP_400_BAD_REQUEST,
             )
+        project.estado_aprobacion = EstadoAprobacion.APROBADO
         project.etapa = EtapaProyecto.ANTEPROYECTO
         project.estado = EstadoProyecto.EN_CURSO
         project.motivo_rechazo = ''
-        project.save(update_fields=['etapa', 'estado', 'motivo_rechazo', 'updated_at'])
+        project.save(update_fields=['estado_aprobacion', 'etapa', 'estado', 'motivo_rechazo', 'updated_at'])
+        registrar(request.user, 'APROBAR', 'proyecto',
+                  f'Propuesta "{project.titulo}" aprobada',
+                  entidad_id=project.id, proyecto=project)
 
         notify(
             project.estudiante,
@@ -287,15 +347,18 @@ class ProyectoRechazarPropuestaView(APIView):
                 {'detail': 'Solo el docente de la materia del estudiante puede rechazar la propuesta.'},
                 status=status.HTTP_403_FORBIDDEN,
             )
-        if project.etapa != EtapaProyecto.PROPUESTA:
+        if project.estado_aprobacion != EstadoAprobacion.PENDIENTE:
             return Response(
-                {'detail': 'Solo se puede rechazar una propuesta en etapa PROPUESTA.'},
+                {'detail': 'Solo se puede rechazar una propuesta pendiente.'},
                 status=status.HTTP_400_BAD_REQUEST,
             )
         motivo = request.data.get('motivo', '').strip()
-        project.estado = EstadoProyecto.EN_REVISION
+        project.estado_aprobacion = EstadoAprobacion.RECHAZADO
         project.motivo_rechazo = motivo
-        project.save(update_fields=['estado', 'motivo_rechazo', 'updated_at'])
+        project.save(update_fields=['estado_aprobacion', 'motivo_rechazo', 'updated_at'])
+        registrar(request.user, 'RECHAZAR', 'proyecto',
+                  f'Propuesta "{project.titulo}" rechazada',
+                  entidad_id=project.id, proyecto=project)
 
         notify(
             project.estudiante,
@@ -337,7 +400,9 @@ class VersionListCreateView(APIView):
         project = ProyectoGrado.objects.filter(pk=pk).first()
         if not project or not puede_ver_proyecto(request.user, project):
             return Response(status=status.HTTP_404_NOT_FOUND)
-        versiones = project.versiones.prefetch_related('anotaciones').all()
+        versiones = project.versiones.prefetch_related(
+            'anotaciones', 'revisiones__revisor'
+        ).all()
         return Response(VersionSerializer(versiones, many=True).data)
 
     def post(self, request, pk):
@@ -364,6 +429,10 @@ class VersionListCreateView(APIView):
             )
             project.estado = EstadoProyecto.EN_REVISION
             project.save(update_fields=['estado', 'updated_at'])
+            crear_revisiones_para(version)
+        registrar(request.user, 'SUBIR_VERSION', 'version',
+                  f'V{version.numero_version} de "{project.titulo}" subida',
+                  entidad_id=version.id, proyecto=project)
 
         notify_many(
             revisores_de(project),
@@ -386,7 +455,7 @@ class VersionDetailView(APIView):
     def get(self, request, pk):
         version = (
             Version.objects.select_related('proyecto__estudiante')
-            .prefetch_related('anotaciones')
+            .prefetch_related('anotaciones', 'revisiones__revisor')
             .filter(pk=pk)
             .first()
         )
@@ -454,17 +523,47 @@ class VersionReviewView(APIView):
                 {'detail': "La acción debe ser 'APROBAR' u 'OBSERVAR'."},
                 status=status.HTTP_400_BAD_REQUEST,
             )
-
-        version.estado = (
-            EstadoVersion.APROBADO if accion == 'APROBAR' else EstadoVersion.OBSERVADO
+        estado_revision = (
+            EstadoRevision.APROBADO if accion == 'APROBAR' else EstadoRevision.OBSERVADO
         )
-        version.revisada_por = request.user
-        version.revisada_el = timezone.now()
-        version.save(update_fields=['estado', 'revisada_por', 'revisada_el'])
+
+        relacion = TutorTribunal.objects.filter(
+            estudiante=version.proyecto.estudiante,
+            docente=request.user,
+            is_active=True,
+        ).first()
+
+        if relacion:
+            # Revisión por revisor: la versión se aprueba solo cuando el tutor
+            # y TODOS los tribunales aprueban; se observa si cualquiera observa.
+            revision, _ = VersionRevision.objects.get_or_create(
+                version=version,
+                revisor=request.user,
+                defaults={'rol_revision': relacion.relacion},
+            )
+            revision.estado = estado_revision
+            revision.save(update_fields=['estado', 'actualizado_el'])
+            recalcular_estado_version(version)
+        elif request.user.rol in ADMIN_ROLES:
+            # La Dirección puede fijar el estado directamente
+            version.estado = (
+                EstadoVersion.APROBADO if accion == 'APROBAR' else EstadoVersion.OBSERVADO
+            )
+            version.save(update_fields=['estado'])
+        else:
+            return Response(
+                {'detail': 'La revisión de documentos es exclusiva del tutor y los tribunales asignados.'},
+                status=status.HTTP_403_FORBIDDEN,
+            )
+
+        version.refresh_from_db()
+        registrar(request.user, accion, 'version',
+                  f'V{version.numero_version} de "{version.proyecto.titulo}": registró {accion}',
+                  entidad_id=version.id, proyecto=version.proyecto)
         logger.info(
-            'Versión %s del proyecto %s %s por %s',
+            'Versión %s del proyecto %s: %s registró %s (estado agregado: %s)',
             version.numero_version, version.proyecto_id,
-            version.estado, request.user.email,
+            request.user.email, accion, version.estado,
         )
 
         notify(

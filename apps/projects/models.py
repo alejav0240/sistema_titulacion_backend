@@ -10,6 +10,23 @@ class EstadoProyecto(models.TextChoices):
     CONCLUIDO = 'CONCLUIDO'
 
 
+class EstadoAprobacion(models.TextChoices):
+    PENDIENTE = 'PENDIENTE'
+    APROBADO = 'APROBADO'
+    RECHAZADO = 'RECHAZADO'
+
+
+class RolRevision(models.TextChoices):
+    TUTOR = 'TUTOR'
+    TRIBUNAL = 'TRIBUNAL'
+
+
+class EstadoRevision(models.TextChoices):
+    PENDIENTE = 'PENDIENTE'
+    APROBADO = 'APROBADO'
+    OBSERVADO = 'OBSERVADO'
+
+
 class EstadoVersion(models.TextChoices):
     APROBADO = 'APROBADO'
     EN_REVISION = 'EN REVISION'
@@ -82,6 +99,11 @@ class ProyectoGrado(models.Model):
         choices=EtapaProyecto.choices,
         default=EtapaProyecto.PROPUESTA
     )
+    estado_aprobacion = models.CharField(
+        max_length=20,
+        choices=EstadoAprobacion.choices,
+        default=EstadoAprobacion.PENDIENTE,
+    )
     motivo_rechazo = models.TextField(blank=True, default='')
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
@@ -130,6 +152,33 @@ class Version(models.Model):
 
     def __str__(self):
         return f"{self.proyecto.titulo} - Version {self.numero_version}"
+
+
+class VersionRevision(models.Model):
+    version = models.ForeignKey(
+        Version,
+        on_delete=models.CASCADE,
+        related_name='revisiones',
+    )
+    revisor = models.ForeignKey(
+        Usuario,
+        on_delete=models.CASCADE,
+        related_name='revisiones_asignadas',
+    )
+    rol_revision = models.CharField(max_length=10, choices=RolRevision.choices)
+    estado = models.CharField(
+        max_length=10,
+        choices=EstadoRevision.choices,
+        default=EstadoRevision.PENDIENTE,
+    )
+    actualizado_el = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        db_table = 'version_revision'
+        unique_together = ('version', 'revisor')
+
+    def __str__(self):
+        return f"{self.revisor.nombre} ({self.rol_revision}) → V{self.version.numero_version}: {self.estado}"
 
 
 class Defensa(models.Model):
