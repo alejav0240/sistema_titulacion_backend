@@ -78,9 +78,9 @@ SIMPLE_JWT = {
     'AUTH_HEADER_TYPES': ('Bearer',),
     'AUTH_COOKIE': 'access_token',
     'AUTH_COOKIE_HTTPONLY': True,
-    'AUTH_COOKIE_DOMAIN': '.soceisi.com',
-    'AUTH_COOKIE_SECURE': True,
-    'AUTH_COOKIE_SAMESITE': 'None',
+    'AUTH_COOKIE_DOMAIN': os.getenv('COOKIE_DOMAIN', None),
+    'AUTH_COOKIE_SECURE': os.getenv('COOKIE_SECURE', 'False') == 'True',
+    'AUTH_COOKIE_SAMESITE': os.getenv('COOKIE_SAMESITE', 'Lax'),
 }
 
 
