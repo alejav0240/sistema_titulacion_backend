@@ -20,14 +20,17 @@ def _set_jwt_cookie(response, name, value, max_age):
     """Setea una cookie JWT con los flags de SIMPLE_JWT (consistente en login y refresh)."""
     if value is None:
         return
-    response.set_cookie(
-        name,
-        value,
-        httponly=settings.SIMPLE_JWT.get('AUTH_COOKIE_HTTPONLY', True),
-        secure=settings.SIMPLE_JWT.get('AUTH_COOKIE_SECURE', False),
-        samesite=settings.SIMPLE_JWT.get('AUTH_COOKIE_SAMESITE', 'Lax'),
-        max_age=max_age,
-    )
+    cookie_kwargs = {
+        'max_age': max_age,
+        'secure': settings.SIMPLE_JWT.get('AUTH_COOKIE_SECURE', False),
+        'httponly': settings.SIMPLE_JWT.get('AUTH_COOKIE_HTTPONLY', True),
+        'samesite': settings.SIMPLE_JWT.get('AUTH_COOKIE_SAMESITE', 'Lax'),
+        'path': '/',
+    }
+    domain = settings.SIMPLE_JWT.get('AUTH_COOKIE_DOMAIN')
+    if domain:
+        cookie_kwargs['domain'] = domain
+    response.set_cookie(name, value, **cookie_kwargs)
 
 
 class CookieTokenObtainPairSerializer(TokenObtainPairSerializer):

@@ -169,6 +169,27 @@ CORS_ALLOW_CREDENTIALS = True
 
 CORS_ALLOW_ALL_ORIGINS = False
 
+# CSRF - Necesario para peticiones cross-origin con cookies
+CSRF_TRUSTED_ORIGINS = [
+    o.strip()
+    for o in os.getenv('CSRF_TRUSTED_ORIGINS', 'http://localhost:3000,http://127.0.0.1:3000').split(',')
+    if o.strip()
+]
+
+# Seguridad SSL/Proxy (Cloudflare Tunnels)
+SECURE_PROXY_SSL_HEADER = ('HTTP_X_FORWARDED_PROTO', 'https')
+SECURE_SSL_REDIRECT = False  # Cloudflare ya hace HTTPS
+
+# Cookies seguras
+SESSION_COOKIE_SECURE = os.getenv('COOKIE_SECURE', 'False') == 'True'
+CSRF_COOKIE_SECURE = os.getenv('COOKIE_SECURE', 'False') == 'True'
+
+# HSTS (solo si COOKIE_SECURE=True)
+if SESSION_COOKIE_SECURE:
+    SECURE_HSTS_SECONDS = 31536000
+    SECURE_HSTS_INCLUDE_SUBDOMAINS = True
+    SECURE_HSTS_PRELOAD = True
+
 # Internationalization
 # https://docs.djangoproject.com/en/6.0/topics/i18n/
 
