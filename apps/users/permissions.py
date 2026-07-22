@@ -2,7 +2,7 @@ from rest_framework import permissions
 
 
 DOCENTE_ROLES = ['DOCENTE', 'TUTOR', 'TRIBUNAL']
-ADMIN_ROLES = ['DIRECTOR', 'DTC']
+ADMIN_ROLES = ['DIRECTOR', 'DTC', 'COMITE_EVALUACION']
 
 
 class IsDirectorOrDTC(permissions.BasePermission):

@@ -11,6 +11,7 @@ from django.utils.encoding import force_bytes, force_str
 from django.utils.http import urlsafe_base64_decode, urlsafe_base64_encode
 from rest_framework import viewsets, status
 from rest_framework.decorators import action
+from rest_framework.pagination import PageNumberPagination
 from rest_framework.permissions import AllowAny
 from rest_framework.response import Response
 from rest_framework.parsers import MultiPartParser
@@ -25,11 +26,18 @@ from apps.users.serializers import UsuarioSerializer, UsuarioCreateSerializer, U
 logger = logging.getLogger(__name__)
 
 
+class UsuariosPagination(PageNumberPagination):
+    page_size = 10
+    page_size_query_param = 'page_size'
+    max_page_size = 100
+
+
 class UsuarioViewSet(viewsets.ModelViewSet):
     queryset = Usuario.objects.all()
+    pagination_class = UsuariosPagination
 
     def get_queryset(self):
-        queryset = Usuario.objects.all().order_by('-created_at')
+        queryset = Usuario.objects.select_related('cupos_docente').order_by('-created_at')
         rol = self.request.query_params.get('rol')
         estado = self.request.query_params.get('estado')
         busqueda = (self.request.query_params.get('search') or '').strip()
@@ -89,7 +97,7 @@ class MeView(APIView):
     permission_classes = [IsAuthenticated]
 
     def get(self, request):
-        return Response(UsuarioSerializer(request.user).data)
+        return Response(UsuarioSerializer(request.user, context={'request': request}).data)
 
     def patch(self, request):
         nombre = str(request.data.get('nombre') or '').strip()
@@ -97,7 +105,7 @@ class MeView(APIView):
             return Response({'nombre': ['El nombre no puede estar vacío.']}, status=status.HTTP_400_BAD_REQUEST)
         request.user.nombre = nombre
         request.user.save(update_fields=['nombre'])
-        return Response(UsuarioSerializer(request.user).data)
+        return Response(UsuarioSerializer(request.user, context={'request': request}).data)
 
 
 class ChangePasswordView(APIView):

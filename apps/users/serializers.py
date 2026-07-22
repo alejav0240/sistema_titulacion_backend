@@ -1,7 +1,8 @@
 import logging
 import secrets
 from rest_framework import serializers
-from apps.users.models import Usuario, Rol
+from apps.users.models import DocenteCupos, Usuario, Rol
+from apps.users.permissions import ADMIN_ROLES
 from django.template.loader import render_to_string
 from django.core.mail import send_mail
 from django.conf import settings
@@ -12,12 +13,17 @@ class UsuarioSerializer(serializers.ModelSerializer):
     roles_efectivos = serializers.SerializerMethodField()
     tutorados_activos = serializers.SerializerMethodField()
     tribunales_activos = serializers.SerializerMethodField()
+    cupos_tutor = serializers.SerializerMethodField()
+    cupos_tribunal = serializers.SerializerMethodField()
+    nivel_tribunal = serializers.SerializerMethodField()
+    fortaleza_docente = serializers.SerializerMethodField()
 
     class Meta:
         model = Usuario
         fields = [
             'id', 'email', 'nombre', 'rol', 'capacidades', 'roles_efectivos',
             'cupos_tutor', 'cupos_tribunal', 'tutorados_activos', 'tribunales_activos',
+            'fortaleza_docente', 'nivel_tribunal',
             'is_active', 'is_staff', 'created_at', 'updated_at',
         ]
         read_only_fields = ['id', 'roles_efectivos', 'tutorados_activos', 'tribunales_activos', 'created_at', 'updated_at']
@@ -27,6 +33,29 @@ class UsuarioSerializer(serializers.ModelSerializer):
 
     def get_tribunales_activos(self, obj):
         return obj.estudiantes_tutorados.filter(is_active=True, relacion='TRIBUNAL').count()
+
+    def get_cupos_tutor(self, obj):
+        cupos = getattr(obj, 'cupos_docente', None)
+        return cupos.cupos_tutor if cupos else 0
+
+    def get_cupos_tribunal(self, obj):
+        cupos = getattr(obj, 'cupos_docente', None)
+        return cupos.cupos_tribunal if cupos else 0
+
+    def get_nivel_tribunal(self, obj):
+        cupos = getattr(obj, 'cupos_docente', None)
+        fortaleza = cupos.fortaleza_docente if cupos else None
+        if fortaleza is None:
+            return None
+        return 'Tribunal de Proyecto' if fortaleza >= 4 else 'Tribunal Metodológico'
+
+    def get_fortaleza_docente(self, obj):
+        """Solo Director/DTC/Comité ven el puntaje crudo; el resto solo ve nivel_tribunal."""
+        request = self.context.get('request')
+        if not (request and request.user.rol in ADMIN_ROLES):
+            return None
+        cupos = getattr(obj, 'cupos_docente', None)
+        return cupos.fortaleza_docente if cupos else None
 
     def get_roles_efectivos(self, obj):
         """Rol principal + roles derivados de asignaciones activas."""
@@ -92,17 +121,23 @@ class UsuarioCreateSerializer(serializers.ModelSerializer):
 
 class UsuarioUpdateSerializer(serializers.ModelSerializer):
     password = serializers.CharField(write_only=True, min_length=8, required=False)
+    cupos_tutor = serializers.IntegerField(required=False, min_value=0)
+    cupos_tribunal = serializers.IntegerField(required=False, min_value=0)
+    fortaleza_docente = serializers.IntegerField(
+        required=False, allow_null=True, min_value=1, max_value=5,
+    )
 
     class Meta:
         model = Usuario
-        fields = ['email', 'nombre', 'rol', 'capacidades', 'cupos_tutor', 'cupos_tribunal', 'is_active', 'password']
+        fields = [
+            'email', 'nombre', 'rol', 'capacidades', 'cupos_tutor', 'cupos_tribunal',
+            'fortaleza_docente', 'is_active', 'password',
+        ]
         extra_kwargs = {
             'email': {'required': False},
             'nombre': {'required': False},
             'rol': {'required': False},
             'capacidades': {'required': False},
-            'cupos_tutor': {'required': False},
-            'cupos_tribunal': {'required': False},
             'is_active': {'required': False},
         }
 
@@ -128,7 +163,15 @@ class UsuarioUpdateSerializer(serializers.ModelSerializer):
         password = validated_data.pop('password', None)
         if password:
             instance.set_password(password)
-        return super().update(instance, validated_data)
+        cupos_data = {
+            campo: validated_data.pop(campo)
+            for campo in ('cupos_tutor', 'cupos_tribunal', 'fortaleza_docente')
+            if campo in validated_data
+        }
+        instance = super().update(instance, validated_data)
+        if cupos_data:
+            DocenteCupos.objects.update_or_create(docente=instance, defaults=cupos_data)
+        return instance
 
 
 class UsuarioImportSerializer(serializers.Serializer):
@@ -158,6 +201,16 @@ class UsuarioImportSerializer(serializers.Serializer):
                     valor = (row.get(key) or '0').strip()
                     return int(valor) if valor.isdigit() else 0
 
+                fortaleza_raw = (row.get('fortalezadocente') or '').strip()
+                fortaleza = None
+                if fortaleza_raw:
+                    if not fortaleza_raw.isdigit() or not (1 <= int(fortaleza_raw) <= 5):
+                        results['errors'].append(
+                            {'row': i, 'error': 'FortalezaDocente debe ser un número entre 1 y 5'}
+                        )
+                        continue
+                    fortaleza = int(fortaleza_raw)
+
                 if not email or not nombre:
                     results['errors'].append({'row': i, 'error': 'Campos obligatorios faltantes'})
                     continue
@@ -171,15 +224,19 @@ class UsuarioImportSerializer(serializers.Serializer):
                     continue
 
                 password = secrets.token_urlsafe(16)
-                user = Usuario.objects.create(
-                    email=email,
-                    nombre=nombre,
-                    rol=rol,
-                    cupos_tutor=_cupo('cupostutor'),
-                    cupos_tribunal=_cupo('cupostribunal'),
-                )
+                user = Usuario.objects.create(email=email, nombre=nombre, rol=rol)
                 user.set_password(password)
                 user.save()
+
+                cupos_tutor_val = _cupo('cupostutor')
+                cupos_tribunal_val = _cupo('cupostribunal')
+                if cupos_tutor_val or cupos_tribunal_val or fortaleza is not None:
+                    DocenteCupos.objects.create(
+                        docente=user,
+                        cupos_tutor=cupos_tutor_val,
+                        cupos_tribunal=cupos_tribunal_val,
+                        fortaleza_docente=fortaleza,
+                    )
 
                 email_enviado = False
                 try:

@@ -1,4 +1,5 @@
 from django.contrib.auth.models import AbstractBaseUser, BaseUserManager, PermissionsMixin
+from django.core.validators import MaxValueValidator, MinValueValidator
 from django.db import models
 
 
@@ -9,6 +10,7 @@ class Rol(models.TextChoices):
     ESTUDIANTE = 'ESTUDIANTE'
     DIRECTOR = 'DIRECTOR'
     DTC = 'DTC'
+    COMITE_EVALUACION = 'COMITE_EVALUACION'
 
 
 class UsuarioManager(BaseUserManager):
@@ -42,9 +44,6 @@ class Usuario(AbstractBaseUser, PermissionsMixin):
     # Flags informativos del perfil (p.ej. "TIEMPO_COMPLETO"); los roles efectivos
     # de tutor/tribunal se derivan de TutorTribunal y de las materias a cargo
     capacidades = models.JSONField(default=list, blank=True)
-    cupos_tutor = models.PositiveIntegerField(default=0)
-    cupos_tribunal = models.PositiveIntegerField(default=0)
-
 
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
@@ -60,3 +59,24 @@ class Usuario(AbstractBaseUser, PermissionsMixin):
 
     def __str__(self):
         return f"{self.nombre} ({self.email})"
+
+
+class DocenteCupos(models.Model):
+    """Atributos exclusivos de docentes, normalizados fuera de Usuario."""
+    docente = models.OneToOneField(
+        Usuario, on_delete=models.CASCADE, related_name='cupos_docente',
+    )
+    cupos_tutor = models.PositiveIntegerField(default=0)
+    cupos_tribunal = models.PositiveIntegerField(default=0)
+    # 1-3: Tribunal Metodológico, 4-5: Tribunal de Proyecto. Solo Director/DTC/Comité
+    # ven el número crudo (ver UsuarioSerializer); el resto ve el texto derivado.
+    fortaleza_docente = models.PositiveSmallIntegerField(
+        null=True, blank=True,
+        validators=[MinValueValidator(1), MaxValueValidator(5)],
+    )
+
+    class Meta:
+        db_table = 'docente_cupos'
+
+    def __str__(self):
+        return f"Cupos de {self.docente.nombre}"
