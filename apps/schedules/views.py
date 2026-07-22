@@ -45,17 +45,24 @@ def grupos_de(user):
 
 
 def cronogramas_para(user):
-    """Visible si (sin grupos O pertenece a alguno) Y (sin públicos O su rol está)."""
-    qs = Cronograma.objects.select_related('creado_por').prefetch_related('grupos')
+    """Visible si: el usuario lo creó, o está en sus `usuarios` puntuales
+    (manda sobre publicos/grupos), o (sin públicos O su rol está) Y (sin
+    grupos O pertenece a alguno)."""
+    qs = Cronograma.objects.select_related('creado_por').prefetch_related('grupos', 'usuarios')
     if user.rol in ADMIN_ROLES:
         return qs
 
     publico = ROL_A_PUBLICO.get(user.rol)
-    if publico:
-        qs = qs.filter(Q(publicos=[]) | Q(publicos__contains=publico))
-
     mis_grupos = grupos_de(user)
-    qs = qs.filter(Q(grupos__isnull=True) | Q(grupos__in=mis_grupos)).distinct()
+    # Si el evento tiene usuarios puntuales asignados, la visibilidad por
+    # rol/grupo queda anulada para todos los que no estén ahí (usuarios manda).
+    visibilidad_normal = Q(usuarios__isnull=True)
+    visibilidad_normal &= (Q(publicos=[]) | Q(publicos__contains=publico)) if publico else Q(publicos=[])
+    visibilidad_normal &= Q(grupos__isnull=True) | Q(grupos__in=mis_grupos)
+
+    qs = qs.filter(
+        Q(creado_por=user) | Q(usuarios=user) | visibilidad_normal
+    ).distinct()
     return qs
 
 
@@ -122,6 +129,13 @@ class CronogramaDetailView(APIView):
             return Response(status=status.HTTP_404_NOT_FOUND)
         if not self._check_permission(request, evento):
             return Response(status=status.HTTP_403_FORBIDDEN)
+
+        from apps.projects.models import Formulario
+        # Los formularios que esta actividad habilitó dependen netamente de que
+        # ella exista: si se borra por error, quedan deshabilitados en su vista
+        # en vez de seguir pidiéndose como si nada.
+        Formulario.objects.filter(actividad_cronograma=evento).update(activo=False)
+
         registrar(request.user, 'ELIMINAR', 'cronograma',
                   f'Actividad "{evento.descripcion}" eliminada', entidad_id=evento.id)
         evento.delete()

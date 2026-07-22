@@ -38,8 +38,14 @@ class Cronograma(models.Model):
     # Lista de públicos objetivo (subset de PUBLICOS); vacía = todos
     publicos = models.JSONField(default=list, blank=True)
     tipo = models.CharField(max_length=100)
+    # Solo aplica cuando tipo == 'FORMULARIO': link a la carpeta (OneDrive/Teams)
+    # donde el docente centraliza la documentación de esa actividad.
+    carpeta_url = models.URLField(blank=True, default='')
     fecha_inicio = models.DateField()
     fecha_fin = models.DateField()
+    # Si se definió por días de duración (en vez de fecha fin explícita), se
+    # guarda acá para poder mostrar el modo original al editar el evento.
+    dias_duracion = models.PositiveIntegerField(null=True, blank=True)
     descripcion = models.CharField(max_length=255)
     semestre = models.IntegerField()
     creado_por = models.ForeignKey(
@@ -54,6 +60,13 @@ class Cronograma(models.Model):
         'academic.Grupo',
         blank=True,
         related_name='eventos_cronograma',
+    )
+    # Usuarios puntuales objetivo (ej. las personas exactas de un proyecto en una
+    # defensa); si tiene valores, prevalece sobre publicos/grupos para ese evento.
+    usuarios = models.ManyToManyField(
+        'users.Usuario',
+        blank=True,
+        related_name='eventos_cronograma_directos',
     )
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
