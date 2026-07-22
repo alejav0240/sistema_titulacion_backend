@@ -17,28 +17,42 @@ from apps.notifications.models import CategoriaNotificacion, Prioridad
 from apps.notifications.services import notify, notify_many, revisores_de
 from apps.projects.models import (
     Defensa,
+    DecisionRol,
     ETAPAS_ORDEN,
     EstadoAprobacion,
     EstadoDefensa,
+    EstadoEntregaFormulario,
+    EstadoMatriz,
     EstadoProyecto,
     EstadoRevision,
     EstadoVersion,
     EtapaProyecto,
+    Formulario,
+    FormularioEntrega,
+    MatrizConsistencia,
     ProyectoGrado,
+    NOTA_MINIMA_APROBACION,
     ResultadoDefensa,
+    RolEntregaFormulario,
+    TipoDefensa,
+    TipoFormulario,
     Version,
     VersionRevision,
     is_direct_pdf_url,
 )
 from apps.projects.serializers import (
     DefensaSerializer,
-    ProyectoGradoCreateSerializer,
+    FormularioEntregaSerializer,
+    FormularioSerializer,
+    MatrizConsistenciaInputSerializer,
+    MatrizConsistenciaSerializer,
     ProyectoGradoSerializer,
     ProyectoGradoUpdateSerializer,
     VersionCreateSerializer,
     VersionSerializer,
 )
 from apps.relationships.models import TutorTribunal
+from apps.projects.services import crear_formulario, personas_del_proyecto
 from apps.users.models import Rol
 from apps.users.permissions import (
     ADMIN_ROLES,
@@ -175,7 +189,7 @@ class ProyectoGradoListCreateView(APIView):
 
         paginator = ProjectsPagination()
         page = paginator.paginate_queryset(proyectos, request)
-        serializer = ProyectoGradoSerializer(page, many=True)
+        serializer = ProyectoGradoSerializer(page, many=True, context={'request': request})
         return paginator.get_paginated_response(serializer.data)
 
     def post(self, request):
@@ -185,14 +199,15 @@ class ProyectoGradoListCreateView(APIView):
                 status=status.HTTP_403_FORBIDDEN,
             )
 
-        unexpected_fields = set(request.data.keys()) - {'titulo', 'descripcion'}
-        if unexpected_fields:
+        matrices_data = request.data.get('matrices')
+        if not isinstance(matrices_data, list) or len(matrices_data) != 3:
             return Response(
-                {'detail': 'Solo se permite registrar el titulo y la descripción del proyecto.'},
+                {'detail': 'Debes registrar exactamente 3 matrices de consistencia '
+                           '(Tema, Problemática y Objetivos).'},
                 status=status.HTTP_400_BAD_REQUEST,
             )
 
-        serializer = ProyectoGradoCreateSerializer(data=request.data)
+        serializer = MatrizConsistenciaInputSerializer(data=matrices_data, many=True)
         serializer.is_valid(raise_exception=True)
 
         with transaction.atomic():
@@ -202,22 +217,24 @@ class ProyectoGradoListCreateView(APIView):
             ).exclude(estado=EstadoProyecto.CONCLUIDO).exists()
             if vigente:
                 return Response(
-                    {'detail': 'Ya tienes un proyecto vigente. Solo puedes registrar una nueva propuesta si la anterior fue rechazada.'},
+                    {'detail': 'Ya tienes un proyecto vigente con matrices en curso.'},
                     status=status.HTTP_400_BAD_REQUEST,
                 )
 
             project = ProyectoGrado.objects.create(
-                titulo=serializer.validated_data['titulo'],
-                descripcion=serializer.validated_data.get('descripcion', ''),
                 estudiante=request.user,
                 estado=EstadoProyecto.EN_REVISION,
             )
+            MatrizConsistencia.objects.bulk_create([
+                MatrizConsistencia(proyecto=project, orden=i, **data)
+                for i, data in enumerate(serializer.validated_data, start=1)
+            ])
         registrar(request.user, 'CREAR', 'proyecto',
-                  f'Propuesta "{project.titulo}" registrada',
+                  'Perfil registrado con 3 matrices de consistencia',
                   entidad_id=project.id, proyecto=project)
 
         return Response(
-            ProyectoGradoSerializer(project).data,
+            ProyectoGradoSerializer(project, context={'request': request}).data,
             status=status.HTTP_201_CREATED,
         )
 
@@ -256,7 +273,7 @@ class ProyectoGradoDetailView(APIView):
         project = self.get_object(request, pk)
         if not project:
             return Response(status=status.HTTP_404_NOT_FOUND)
-        return Response(ProyectoGradoSerializer(project).data)
+        return Response(ProyectoGradoSerializer(project, context={'request': request}).data)
 
     def patch(self, request, pk):
         project = self.get_object(request, pk)
@@ -265,11 +282,12 @@ class ProyectoGradoDetailView(APIView):
         es_dueno = project.estudiante_id == request.user.id
         if not es_dueno and not es_revisor_de(request.user, project):
             return Response(status=status.HTTP_403_FORBIDDEN)
-        # El estudiante solo puede cambiar título y descripción
+        # El estudiante solo puede cambiar la descripción (el título lo fija
+        # la matriz de consistencia aprobada, ver MatrizAprobarView)
         if es_dueno and request.user.rol == Rol.ESTUDIANTE:
             data = {
                 k: v for k, v in request.data.items()
-                if k in ('titulo', 'descripcion')
+                if k in ('descripcion',)
             }
         else:
             data = request.data
@@ -283,7 +301,7 @@ class ProyectoGradoDetailView(APIView):
         serializer = ProyectoGradoUpdateSerializer(project, data=data, partial=True)
         serializer.is_valid(raise_exception=True)
         serializer.save()
-        return Response(ProyectoGradoSerializer(project).data)
+        return Response(ProyectoGradoSerializer(project, context={'request': request}).data)
 
 
 def _es_docente_de_materia_del_estudiante(user, project):
@@ -293,83 +311,280 @@ def _es_docente_de_materia_del_estudiante(user, project):
     ).exists()
 
 
-class ProyectoAprobarPropuestaView(APIView):
-    """Docente de materia aprueba la propuesta inicial del estudiante."""
+def _get_matriz(request, pk, matriz_id):
+    """Devuelve (project, matriz) o (None, None) si no existe/no se puede ver."""
+    project = ProyectoGrado.objects.select_related('estudiante').filter(pk=pk).first()
+    if not project or not puede_ver_proyecto(request.user, project):
+        return None, None
+    matriz = project.matrices.filter(pk=matriz_id).first()
+    return project, matriz
 
-    permission_classes = [IsAuthenticated]
 
-    def post(self, request, pk):
-        project = ProyectoGrado.objects.select_related('estudiante').filter(pk=pk).first()
-        if not project:
-            return Response(status=status.HTTP_404_NOT_FOUND)
-        if not _es_docente_de_materia_del_estudiante(request.user, project):
-            return Response(
-                {'detail': 'Solo el docente de la materia del estudiante puede aprobar la propuesta.'},
-                status=status.HTTP_403_FORBIDDEN,
-            )
-        if project.estado_aprobacion != EstadoAprobacion.PENDIENTE:
-            return Response(
-                {'detail': 'Solo se puede aprobar una propuesta pendiente.'},
-                status=status.HTTP_400_BAD_REQUEST,
-            )
-        project.estado_aprobacion = EstadoAprobacion.APROBADO
-        project.etapa = EtapaProyecto.ANTEPROYECTO
-        project.estado = EstadoProyecto.EN_CURSO
-        project.motivo_rechazo = ''
-        project.save(update_fields=['estado_aprobacion', 'etapa', 'estado', 'motivo_rechazo', 'updated_at'])
-        registrar(request.user, 'APROBAR', 'proyecto',
-                  f'Propuesta "{project.titulo}" aprobada',
-                  entidad_id=project.id, proyecto=project)
-
-        notify(
-            project.estudiante,
-            f'Tu propuesta "{project.titulo}" fue aprobada por {request.user.nombre}. '
-            f'Ya puedes subir tu primer documento.',
-            titulo='Propuesta aprobada',
-            categoria=CategoriaNotificacion.SISTEMA,
-            link=f'/proyectos/{project.id}',
-            emisor=request.user,
+def _permiso_decision(request, project, matriz):
+    """Valida quién puede votar y si la matriz sigue editable. Devuelve
+    (es_docente, es_comite, rol_label) o un Response de error."""
+    es_docente = (
+        request.user.rol == Rol.DOCENTE
+        and _es_docente_de_materia_del_estudiante(request.user, project)
+    )
+    # El Comité de Evaluación decide como bloque: cualquier miembro activo
+    # de ADMIN_ROLES (Director/DTC/Comité) cuenta como decisión del comité.
+    es_comite = request.user.rol in ADMIN_ROLES
+    if not es_docente and not es_comite:
+        return Response(
+            {'detail': 'Solo el docente de la materia o el Comité de Evaluación '
+                       'pueden decidir sobre esta matriz.'},
+            status=status.HTTP_403_FORBIDDEN,
         )
-        return Response(ProyectoGradoSerializer(project).data)
+    # `motivo_rechazo` (a diferencia de los motivos por rol) solo se llena cuando
+    # el estudiante elige otra matriz entre varias aprobadas: esta quedó
+    # descartada por esa elección y ya no está en revisión (evita que un voto
+    # posterior la "resucite" a APROBADA pisando la elección del estudiante).
+    if matriz.motivo_rechazo:
+        return Response(
+            {'detail': 'El proyecto ya tiene otro tema elegido; esta matriz ya no está en revisión.'},
+            status=status.HTTP_400_BAD_REQUEST,
+        )
+    # Una vez que esta matriz quedó elegida y el proyecto avanzó de etapa, la
+    # decisión que la sostiene queda fija (ya se generaron pasos derivados).
+    if matriz.elegida and project.etapa != EtapaProyecto.PROPUESTA:
+        return Response(
+            {'detail': 'Esta matriz ya no se puede editar: el proyecto avanzó de etapa.'},
+            status=status.HTTP_400_BAD_REQUEST,
+        )
+    rol_label = 'docente' if es_docente else 'comité de evaluación'
+    return es_docente, es_comite, rol_label
 
 
-class ProyectoRechazarPropuestaView(APIView):
-    """Docente de materia rechaza la propuesta inicial del estudiante."""
-
-    permission_classes = [IsAuthenticated]
-
-    def post(self, request, pk):
-        project = ProyectoGrado.objects.select_related('estudiante').filter(pk=pk).first()
-        if not project:
-            return Response(status=status.HTTP_404_NOT_FOUND)
-        if not _es_docente_de_materia_del_estudiante(request.user, project):
-            return Response(
-                {'detail': 'Solo el docente de la materia del estudiante puede rechazar la propuesta.'},
-                status=status.HTTP_403_FORBIDDEN,
+def _post_decision(request, project, matriz, decision, rol_label):
+    """Efectos tras una votación: fija el proyecto o notifica según corresponda."""
+    if decision == DecisionRol.APROBADO:
+        if matriz.estado == EstadoMatriz.APROBADA:
+            ya_hay_elegida = project.matrices.filter(elegida=True).exclude(pk=matriz.pk).exists()
+            if not ya_hay_elegida:
+                matriz.elegida = True
+                matriz.save(update_fields=['elegida'])
+                project.titulo = matriz.tema
+                project.estado_aprobacion = EstadoAprobacion.APROBADO
+                project.etapa = EtapaProyecto.ANTEPROYECTO
+                project.estado = EstadoProyecto.EN_CURSO
+                project.save(update_fields=['titulo', 'estado_aprobacion', 'etapa', 'estado', 'updated_at'])
+                notify(
+                    project.estudiante,
+                    f'Tu tema "{matriz.tema}" fue aprobado por docente y comité. '
+                    f'Ya puedes subir tu primer documento.',
+                    titulo='Tema aprobado',
+                    categoria=CategoriaNotificacion.SISTEMA,
+                    link=f'/proyectos/{project.id}',
+                    emisor=request.user,
+                )
+            else:
+                notify(
+                    project.estudiante,
+                    f'Tu matriz "{matriz.tema}" también fue aprobada por docente y comité. '
+                    f'Puedes elegirla como alternativa a tu tema actual.',
+                    titulo='Matriz alternativa aprobada',
+                    categoria=CategoriaNotificacion.SISTEMA,
+                    link=f'/proyectos/{project.id}',
+                    emisor=request.user,
+                )
+        else:
+            notify(
+                project.estudiante,
+                f'Tu matriz "{matriz.tema}" fue aprobada por {rol_label}, '
+                f'falta la otra aprobación.',
+                titulo='Matriz aprobada parcialmente',
+                categoria=CategoriaNotificacion.SISTEMA,
+                link=f'/proyectos/{project.id}',
+                emisor=request.user,
             )
-        if project.estado_aprobacion != EstadoAprobacion.PENDIENTE:
-            return Response(
-                {'detail': 'Solo se puede rechazar una propuesta pendiente.'},
-                status=status.HTTP_400_BAD_REQUEST,
-            )
-        motivo = request.data.get('motivo', '').strip()
-        project.estado_aprobacion = EstadoAprobacion.RECHAZADO
-        project.motivo_rechazo = motivo
-        project.save(update_fields=['estado_aprobacion', 'motivo_rechazo', 'updated_at'])
-        registrar(request.user, 'RECHAZAR', 'proyecto',
-                  f'Propuesta "{project.titulo}" rechazada',
-                  entidad_id=project.id, proyecto=project)
-
+    else:
+        motivo = matriz.motivo_rechazo_docente or matriz.motivo_rechazo_comite
         notify(
             project.estudiante,
-            f'Tu propuesta "{project.titulo}" fue rechazada por {request.user.nombre}.'
+            f'Tu matriz "{matriz.tema}" fue rechazada por {rol_label}.'
             + (f' Motivo: {motivo}' if motivo else ''),
-            titulo='Propuesta rechazada',
+            titulo='Matriz rechazada',
             categoria=CategoriaNotificacion.SISTEMA,
             link=f'/proyectos/{project.id}',
             emisor=request.user,
         )
-        return Response(ProyectoGradoSerializer(project).data)
+
+
+class MatrizAprobarView(APIView):
+    """El docente de la materia y el Comité de Evaluación aprueban una matriz
+    de forma independiente; cuando ambos aprobaron, esa matriz fija el título
+    oficial del proyecto y este avanza a ANTEPROYECTO (o queda disponible para
+    que el estudiante elija, si el proyecto ya tiene otra matriz elegida)."""
+
+    permission_classes = [IsAuthenticated]
+
+    def post(self, request, pk, matriz_id):
+        project, matriz = _get_matriz(request, pk, matriz_id)
+        if not project:
+            return Response(status=status.HTTP_404_NOT_FOUND)
+        if not matriz:
+            return Response(status=status.HTTP_404_NOT_FOUND)
+
+        resultado = _permiso_decision(request, project, matriz)
+        if isinstance(resultado, Response):
+            return resultado
+        es_docente, es_comite, rol_label = resultado
+
+        campos = ['updated_at']
+        if es_docente:
+            matriz.decision_docente = DecisionRol.APROBADO
+            matriz.motivo_rechazo_docente = ''
+            campos += ['decision_docente', 'motivo_rechazo_docente']
+        if es_comite:
+            matriz.decision_comite = DecisionRol.APROBADO
+            matriz.motivo_rechazo_comite = ''
+            campos += ['decision_comite', 'motivo_rechazo_comite']
+        matriz.recalcular_estado()
+        campos.append('estado')
+        matriz.save(update_fields=campos)
+
+        registrar(
+            request.user, 'APROBAR', 'matriz',
+            f'Matriz {matriz.orden} ("{matriz.tema}") aprobada por {rol_label}',
+            entidad_id=matriz.id, proyecto=project,
+        )
+        _post_decision(request, project, matriz, DecisionRol.APROBADO, rol_label)
+
+        return Response(ProyectoGradoSerializer(project, context={'request': request}).data)
+
+
+class MatrizRechazarView(APIView):
+    """El docente o el Comité de Evaluación rechazan una matriz con motivo,
+    para que el estudiante la corrija y la vuelva a presentar."""
+
+    permission_classes = [IsAuthenticated]
+
+    def post(self, request, pk, matriz_id):
+        project, matriz = _get_matriz(request, pk, matriz_id)
+        if not project:
+            return Response(status=status.HTTP_404_NOT_FOUND)
+        if not matriz:
+            return Response(status=status.HTTP_404_NOT_FOUND)
+
+        resultado = _permiso_decision(request, project, matriz)
+        if isinstance(resultado, Response):
+            return resultado
+        es_docente, es_comite, rol_label = resultado
+
+        motivo = (request.data.get('motivo') or '').strip()
+        campos = ['updated_at']
+        if es_docente:
+            matriz.decision_docente = DecisionRol.RECHAZADO
+            matriz.motivo_rechazo_docente = motivo
+            campos += ['decision_docente', 'motivo_rechazo_docente']
+        if es_comite:
+            matriz.decision_comite = DecisionRol.RECHAZADO
+            matriz.motivo_rechazo_comite = motivo
+            campos += ['decision_comite', 'motivo_rechazo_comite']
+        matriz.recalcular_estado()
+        campos.append('estado')
+        matriz.save(update_fields=campos)
+
+        registrar(
+            request.user, 'RECHAZAR', 'matriz',
+            f'Matriz {matriz.orden} ("{matriz.tema}") rechazada por {rol_label}',
+            entidad_id=matriz.id, proyecto=project,
+        )
+        _post_decision(request, project, matriz, DecisionRol.RECHAZADO, rol_label)
+
+        return Response(ProyectoGradoSerializer(project, context={'request': request}).data)
+
+
+class MatrizSeleccionarView(APIView):
+    """El estudiante elige, entre varias matrices con doble aprobación, cuál
+    alimenta su proyecto; las demás quedan rechazadas automáticamente."""
+
+    permission_classes = [IsAuthenticated]
+
+    def post(self, request, pk, matriz_id):
+        project = ProyectoGrado.objects.filter(pk=pk, estudiante=request.user).first()
+        if not project:
+            return Response(status=status.HTTP_404_NOT_FOUND)
+        matriz = project.matrices.filter(pk=matriz_id).first()
+        if not matriz:
+            return Response(status=status.HTTP_404_NOT_FOUND)
+        if matriz.estado != EstadoMatriz.APROBADA:
+            return Response(
+                {'detail': 'Solo puedes elegir una matriz con doble aprobación.'},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        # La etapa avanza a ANTEPROYECTO en el mismo instante en que la primera
+        # matriz queda elegida, así que no sirve como bloqueo aquí (siempre
+        # habría avanzado ya). Se usa en cambio si el estudiante ya subió algún
+        # documento: ahí sí cambiar de tema sería destructivo.
+        if project.versiones.exists():
+            return Response(
+                {'detail': 'Ya no puedes cambiar de tema: ya subiste documentos del proyecto.'},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        with transaction.atomic():
+            matriz.elegida = True
+            matriz.save(update_fields=['elegida'])
+            project.titulo = matriz.tema
+            project.estado_aprobacion = EstadoAprobacion.APROBADO
+            project.etapa = EtapaProyecto.ANTEPROYECTO
+            project.estado = EstadoProyecto.EN_CURSO
+            project.save(update_fields=['titulo', 'estado_aprobacion', 'etapa', 'estado', 'updated_at'])
+            otras = project.matrices.filter(
+                Q(estado=EstadoMatriz.APROBADA) | Q(elegida=True)
+            ).exclude(pk=matriz.pk)
+            for otra in otras:
+                otra.estado = EstadoMatriz.RECHAZADA
+                otra.motivo_rechazo = 'No seleccionada por el estudiante.'
+                otra.elegida = False
+                otra.save(update_fields=['estado', 'motivo_rechazo', 'elegida', 'updated_at'])
+
+        registrar(
+            request.user, 'SELECCIONAR', 'matriz',
+            f'Estudiante eligió la matriz {matriz.orden} ("{matriz.tema}") entre varias aprobadas',
+            entidad_id=matriz.id, proyecto=project,
+        )
+
+        return Response(ProyectoGradoSerializer(project, context={'request': request}).data)
+
+
+class MatrizDetailView(APIView):
+    """El estudiante corrige una matriz rechazada y la vuelve a poner en revisión."""
+
+    permission_classes = [IsAuthenticated]
+
+    def patch(self, request, pk, matriz_id):
+        project = ProyectoGrado.objects.filter(pk=pk, estudiante=request.user).first()
+        if not project:
+            return Response(status=status.HTTP_404_NOT_FOUND)
+        matriz = project.matrices.filter(pk=matriz_id).first()
+        if not matriz:
+            return Response(status=status.HTTP_404_NOT_FOUND)
+        if matriz.estado != EstadoMatriz.RECHAZADA:
+            return Response(
+                {'detail': 'Solo puedes editar una matriz rechazada.'},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        serializer = MatrizConsistenciaInputSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        for field, value in serializer.validated_data.items():
+            setattr(matriz, field, value)
+        matriz.estado = EstadoMatriz.PENDIENTE
+        matriz.decision_docente = DecisionRol.PENDIENTE
+        matriz.motivo_rechazo_docente = ''
+        matriz.decision_comite = DecisionRol.PENDIENTE
+        matriz.motivo_rechazo_comite = ''
+        matriz.motivo_rechazo = ''
+        matriz.save()
+
+        registrar(request.user, 'EDITAR', 'matriz',
+                  f'Matriz {matriz.orden} corregida y reenviada',
+                  entidad_id=matriz.id, proyecto=project)
+
+        return Response(ProyectoGradoSerializer(project, context={'request': request}).data)
 
 
 class ProyectoGradoActiveView(APIView):
@@ -382,14 +597,11 @@ class ProyectoGradoActiveView(APIView):
                 status=status.HTTP_403_FORBIDDEN,
             )
 
-        project = (
-            proyectos_para(request.user)
-            .exclude(estado=EstadoProyecto.CONCLUIDO)
-            .order_by('-created_at')
-            .first()
-        )
+        # Un proyecto CONCLUIDO se sigue mostrando (en modo lectura en el
+        # frontend): solo se excluye para dejar registrar uno nuevo si hace falta.
+        project = proyectos_para(request.user).order_by('-created_at').first()
         return Response({
-            'project': ProyectoGradoSerializer(project).data if project else None,
+            'project': ProyectoGradoSerializer(project, context={'request': request}).data if project else None,
         })
 
 
@@ -413,6 +625,11 @@ class VersionListCreateView(APIView):
             return Response(
                 {'detail': 'Solo el estudiante dueño puede subir versiones.'},
                 status=status.HTTP_403_FORBIDDEN,
+            )
+        if project.estado == EstadoProyecto.CONCLUIDO:
+            return Response(
+                {'detail': 'El proyecto ya está concluido: no se pueden subir más versiones.'},
+                status=status.HTTP_400_BAD_REQUEST,
             )
 
         serializer = VersionCreateSerializer(data=request.data)
@@ -816,7 +1033,7 @@ class DefensaView(APIView):
         defensa = Defensa.objects.filter(proyecto=project).first()
         if not defensa:
             return Response(None)
-        return Response(DefensaSerializer(defensa).data)
+        return Response(DefensaSerializer(defensa, context={'request': request}).data)
 
     def post(self, request, pk):
         project = self._get_project(request, pk)
@@ -838,6 +1055,18 @@ class DefensaView(APIView):
                            'una versión aprobada.'},
                 status=status.HTTP_400_BAD_REQUEST,
             )
+        tipo_defensa = request.data.get('tipo_defensa', TipoDefensa.INTERNA)
+        if tipo_defensa == TipoDefensa.INTERNA:
+            f3 = project.formularios.prefetch_related('entregas').filter(tipo='F3').first()
+            f3_completo = bool(f3) and f3.entregas.exists() and all(
+                e.estado == 'ENTREGADO' for e in f3.entregas.all()
+            )
+            if not f3_completo:
+                return Response(
+                    {'detail': 'La defensa interna se habilita recién cuando el '
+                               'formulario F3 está completo.'},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
 
         serializer = DefensaSerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
@@ -846,6 +1075,21 @@ class DefensaView(APIView):
         if project.etapa != EtapaProyecto.DEFENSA:
             project.etapa = EtapaProyecto.DEFENSA
             project.save(update_fields=['etapa', 'updated_at'])
+
+        from apps.schedules.models import Cronograma
+
+        fecha_evento = timezone.localtime(defensa.fecha_hora).date()
+        evento = Cronograma.objects.create(
+            tipo='DEFENSA',
+            descripcion=f'DEFENSA - {project.titulo}'[:255],
+            fecha_inicio=fecha_evento,
+            fecha_fin=fecha_evento,
+            semestre=1,
+            creado_por=request.user,
+        )
+        evento.usuarios.set(personas_del_proyecto(project))
+        defensa.evento_cronograma = evento
+        defensa.save(update_fields=['evento_cronograma'])
 
         tribunal = [
             rel.docente
@@ -865,7 +1109,10 @@ class DefensaView(APIView):
             emisor=request.user,
         )
         logger.info('Defensa programada para el proyecto %s por %s', project.id, request.user.email)
-        return Response(DefensaSerializer(defensa).data, status=status.HTTP_201_CREATED)
+        return Response(
+            DefensaSerializer(defensa, context={'request': request}).data,
+            status=status.HTTP_201_CREATED,
+        )
 
     def patch(self, request, pk):
         project = self._get_project(request, pk)
@@ -883,35 +1130,46 @@ class DefensaView(APIView):
                 status=status.HTTP_404_NOT_FOUND,
             )
 
-        serializer = DefensaSerializer(defensa, data=request.data, partial=True)
+        # El resultado ya no se elige a mano: se deriva de la calificación
+        # (>=51 aprobado) al marcar la defensa como realizada.
+        data = {k: v for k, v in request.data.items() if k != 'resultado'}
+        serializer = DefensaSerializer(defensa, data=data, partial=True)
         serializer.is_valid(raise_exception=True)
 
         nuevo_estado = serializer.validated_data.get('estado', defensa.estado)
         if nuevo_estado == EstadoDefensa.REALIZADA:
             calificacion = serializer.validated_data.get('calificacion', defensa.calificacion)
-            resultado = serializer.validated_data.get('resultado', defensa.resultado)
-            if calificacion is None or not resultado:
+            if calificacion is None:
                 return Response(
                     {'detail': 'Para marcar la defensa como realizada debes registrar '
-                               'la calificación y el resultado.'},
+                               'la calificación.'},
                     status=status.HTTP_400_BAD_REQUEST,
                 )
+            serializer.validated_data['resultado'] = (
+                ResultadoDefensa.APROBADO if calificacion >= NOTA_MINIMA_APROBACION
+                else ResultadoDefensa.REPROBADO
+            )
 
         defensa = serializer.save()
 
+        if defensa.evento_cronograma_id:
+            evento = defensa.evento_cronograma
+            fecha_evento = timezone.localtime(defensa.fecha_hora).date()
+            if evento.fecha_inicio != fecha_evento or evento.fecha_fin != fecha_evento:
+                evento.fecha_inicio = fecha_evento
+                evento.fecha_fin = fecha_evento
+                evento.save(update_fields=['fecha_inicio', 'fecha_fin', 'updated_at'])
+
         if defensa.estado == EstadoDefensa.REALIZADA:
-            aprobada = defensa.resultado in (
-                ResultadoDefensa.APROBADO,
-                ResultadoDefensa.APROBADO_CON_OBSERVACIONES,
-            )
-            if aprobada and project.estado != EstadoProyecto.CONCLUIDO:
+            aprobada = defensa.resultado == ResultadoDefensa.APROBADO
+            if aprobada and defensa.tipo_defensa == TipoDefensa.PUBLICA and project.estado != EstadoProyecto.CONCLUIDO:
                 project.estado = EstadoProyecto.CONCLUIDO
                 project.etapa = EtapaProyecto.DEFENSA
                 project.save(update_fields=['estado', 'etapa', 'updated_at'])
             notify(
                 project.estudiante,
                 f'Tu defensa de "{project.titulo}" fue registrada: '
-                f'{defensa.get_resultado_display()} con nota {defensa.calificacion}.',
+                f'{defensa.get_resultado_display()}.',
                 titulo='Resultado de defensa',
                 categoria=CategoriaNotificacion.SISTEMA,
                 prioridad=Prioridad.ALTA,
@@ -923,4 +1181,169 @@ class DefensaView(APIView):
                 project.id, defensa.resultado, defensa.calificacion, request.user.email,
             )
 
-        return Response(DefensaSerializer(defensa).data)
+        return Response(DefensaSerializer(defensa, context={'request': request}).data)
+
+
+class FormularioListCreateView(APIView):
+    """F1-F4: checkpoints fijos por proyecto, creados por el docente de la
+    materia (o la Dirección) cuando corresponde. Cada participante entrega
+    solo un link (nunca un archivo)."""
+
+    permission_classes = [IsAuthenticated]
+
+    def get(self, request):
+        proyecto_id = request.query_params.get('proyecto')
+        if not proyecto_id:
+            return Response(
+                {'detail': 'Falta el parámetro proyecto.'},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        project = ProyectoGrado.objects.filter(pk=proyecto_id).first()
+        if not project or not puede_ver_proyecto(request.user, project):
+            return Response(status=status.HTTP_404_NOT_FOUND)
+        formularios = project.formularios.prefetch_related('entregas').all()
+        return Response(FormularioSerializer(formularios, many=True).data)
+
+    def post(self, request):
+        tipo = request.data.get('tipo')
+        if tipo not in TipoFormulario.values:
+            return Response(
+                {'detail': 'Tipo de formulario inválido.'},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        project = (
+            ProyectoGrado.objects.select_related('estudiante')
+            .filter(pk=request.data.get('proyecto'))
+            .first()
+        )
+        if not project:
+            return Response(status=status.HTTP_404_NOT_FOUND)
+        es_docente = (
+            request.user.rol == Rol.DOCENTE
+            and _es_docente_de_materia_del_estudiante(request.user, project)
+        )
+        if not es_docente and request.user.rol not in ADMIN_ROLES:
+            return Response(
+                {'detail': 'Solo el docente de la materia o la Dirección pueden '
+                           'habilitar este formulario.'},
+                status=status.HTTP_403_FORBIDDEN,
+            )
+        if Formulario.objects.filter(proyecto=project, tipo=tipo).exists():
+            return Response(
+                {'detail': f'El formulario {tipo} ya fue creado para este proyecto.'},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        formulario = crear_formulario(project, tipo, request.user)
+
+        return Response(
+            FormularioSerializer(formulario).data, status=status.HTTP_201_CREATED
+        )
+
+
+class FormularioEntregaDetailView(APIView):
+    permission_classes = [IsAuthenticated]
+
+    def patch(self, request, pk):
+        entrega = (
+            FormularioEntrega.objects.select_related(
+                'formulario__proyecto__estudiante', 'usuario',
+            )
+            .filter(pk=pk)
+            .first()
+        )
+        if not entrega:
+            return Response(status=status.HTTP_404_NOT_FOUND)
+        if not entrega.formulario.activo:
+            return Response(
+                {'detail': 'Este formulario fue deshabilitado: su actividad fue eliminada del cronograma.'},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        project = entrega.formulario.proyecto
+        es_propio = entrega.usuario_id == request.user.id
+        es_gestor = request.user.rol in ADMIN_ROLES or (
+            request.user.rol == Rol.DOCENTE
+            and _es_docente_de_materia_del_estudiante(request.user, project)
+        )
+        if not es_propio and not es_gestor:
+            return Response(status=status.HTTP_403_FORBIDDEN)
+
+        campos = []
+        if 'link_url' in request.data:
+            entrega.link_url = (request.data.get('link_url') or '').strip()
+            entrega.estado = (
+                EstadoEntregaFormulario.ENTREGADO if entrega.link_url
+                else EstadoEntregaFormulario.PENDIENTE
+            )
+            entrega.entregado_el = timezone.now() if entrega.link_url else None
+            campos += ['link_url', 'estado', 'entregado_el']
+        if 'nombre_archivo' in request.data:
+            entrega.nombre_archivo = (request.data.get('nombre_archivo') or '').strip()
+            campos.append('nombre_archivo')
+        # Nota/acta: solo tiene sentido en F3/F4, y solo la llena quien gestiona.
+        if entrega.formulario.tipo in ('F3', 'F4') and es_gestor:
+            if 'nota' in request.data:
+                entrega.nota = request.data.get('nota')
+                campos.append('nota')
+            if 'acta_url' in request.data:
+                entrega.acta_url = (request.data.get('acta_url') or '').strip()
+                campos.append('acta_url')
+
+        if not campos:
+            return Response(
+                {'detail': 'No hay nada para actualizar.'},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        entrega.save(update_fields=campos)
+
+        registrar(request.user, 'ENTREGAR', 'formulario_entrega',
+                  f'{entrega.rol} entregó {entrega.formulario.tipo} de "{project.titulo}"',
+                  entidad_id=entrega.id, proyecto=project)
+
+        return Response(FormularioEntregaSerializer(entrega).data)
+
+
+class MatrizCorreccionesExportView(APIView):
+    """Exporta a PDF la matriz de correcciones (anotaciones) de un proyecto."""
+
+    permission_classes = [IsAuthenticated]
+
+    def get(self, request, pk):
+        from apps.annotations.models import Anotacion
+        from apps.reports.exports import _pdf_response
+
+        project = ProyectoGrado.objects.filter(pk=pk).first()
+        if not project or not puede_ver_proyecto(request.user, project):
+            return Response(status=status.HTTP_404_NOT_FOUND)
+
+        anotaciones = (
+            Anotacion.objects.filter(version__proyecto=project)
+            .select_related('autor', 'version')
+            .order_by('version__numero_version', 'codigo')
+        )
+        filas = [
+            [
+                f"V{a.version.numero_version}",
+                a.codigo_display,
+                a.autor.nombre,
+                a.nota_observacion.comentario if a.nota_observacion else '',
+                a.accion_realizada or '—',
+                a.estado,
+                a.veces_reobservada,
+            ]
+            for a in anotaciones
+        ]
+        columnas = [
+            ('Versión', 'version', 10),
+            ('Código', 'codigo', 12),
+            ('Revisor', 'revisor', 25),
+            ('Observación', 'observacion', 45),
+            ('Corrección', 'correccion', 45),
+            ('Estado', 'estado', 15),
+            ('Reobs.', 'reobs', 8),
+        ]
+        return _pdf_response(
+            filas, columnas=columnas,
+            titulo_doc=f'AcademicFlow — Matriz de correcciones: {project.titulo}',
+            prefijo='matriz_correcciones',
+        )

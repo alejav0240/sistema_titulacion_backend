@@ -2,11 +2,20 @@ from rest_framework import serializers
 
 from apps.projects.models import (
     Defensa,
+    Formulario,
+    FormularioEntrega,
+    MatrizConsistencia,
     ProyectoGrado,
     Version,
     extract_drive_file_id,
     is_direct_pdf_url,
 )
+from apps.users.permissions import ADMIN_ROLES
+
+
+def _puede_ver_calificacion(context):
+    request = context.get('request')
+    return bool(request and request.user.rol in ADMIN_ROLES)
 
 
 class VersionSerializer(serializers.ModelSerializer):
@@ -66,6 +75,24 @@ class VersionCreateSerializer(serializers.Serializer):
         return value
 
 
+class MatrizConsistenciaSerializer(serializers.ModelSerializer):
+    class Meta:
+        model = MatrizConsistencia
+        fields = [
+            'id', 'proyecto', 'orden', 'tema', 'problematica', 'objetivos',
+            'estado', 'decision_docente', 'motivo_rechazo_docente',
+            'decision_comite', 'motivo_rechazo_comite', 'motivo_rechazo',
+            'elegida', 'created_at', 'updated_at',
+        ]
+        read_only_fields = fields
+
+
+class MatrizConsistenciaInputSerializer(serializers.Serializer):
+    tema = serializers.CharField(max_length=255)
+    problematica = serializers.CharField()
+    objetivos = serializers.CharField()
+
+
 class ProyectoGradoSerializer(serializers.ModelSerializer):
     estudiante_nombre = serializers.CharField(source='estudiante.nombre', read_only=True)
     estudiante_email = serializers.CharField(source='estudiante.email', read_only=True)
@@ -75,6 +102,8 @@ class ProyectoGradoSerializer(serializers.ModelSerializer):
     observaciones_pendientes = serializers.SerializerMethodField()
     tutor_nombre = serializers.SerializerMethodField()
     tribunal_nombres = serializers.SerializerMethodField()
+    matrices = MatrizConsistenciaSerializer(many=True, read_only=True)
+    formularios = serializers.SerializerMethodField()
 
     defensa = serializers.SerializerMethodField()
 
@@ -84,9 +113,12 @@ class ProyectoGradoSerializer(serializers.ModelSerializer):
             'id', 'codigo', 'titulo', 'descripcion', 'estudiante', 'estudiante_nombre',
             'estudiante_email', 'estado', 'etapa', 'estado_aprobacion', 'motivo_rechazo',
             'estado_revision', 'ultima_version', 'observaciones_pendientes', 'tutor_nombre',
-            'tribunal_nombres', 'defensa', 'created_at', 'updated_at',
+            'tribunal_nombres', 'matrices', 'formularios', 'defensa', 'created_at', 'updated_at',
         ]
         read_only_fields = fields
+
+    def get_formularios(self, obj):
+        return FormularioSerializer(obj.formularios.all(), many=True).data
 
     def get_defensa(self, obj):
         try:
@@ -97,8 +129,9 @@ class ProyectoGradoSerializer(serializers.ModelSerializer):
             'id': defensa.id,
             'fecha_hora': defensa.fecha_hora,
             'lugar': defensa.lugar,
+            'tipo_defensa': defensa.tipo_defensa,
             'estado': defensa.estado,
-            'calificacion': defensa.calificacion,
+            'calificacion': defensa.calificacion if _puede_ver_calificacion(self.context) else None,
             'resultado': defensa.resultado,
         }
 
@@ -157,18 +190,12 @@ class ProyectoGradoSerializer(serializers.ModelSerializer):
 class ProyectoGradoUpdateSerializer(serializers.ModelSerializer):
     class Meta:
         model = ProyectoGrado
-        fields = ['titulo', 'descripcion', 'estado', 'etapa']
+        fields = ['descripcion', 'estado', 'etapa']
         extra_kwargs = {
-            'titulo': {'required': False},
             'descripcion': {'required': False},
             'estado': {'required': False},
             'etapa': {'required': False},
         }
-
-
-class ProyectoGradoCreateSerializer(serializers.Serializer):
-    titulo = serializers.CharField(max_length=255)
-    descripcion = serializers.CharField(required=False, allow_blank=True, default='')
 
 
 class DefensaSerializer(serializers.ModelSerializer):
@@ -181,14 +208,20 @@ class DefensaSerializer(serializers.ModelSerializer):
     class Meta:
         model = Defensa
         fields = [
-            'id', 'proyecto', 'proyecto_titulo', 'fecha_hora', 'lugar', 'estado',
-            'calificacion', 'resultado', 'acta_url', 'observaciones',
+            'id', 'proyecto', 'proyecto_titulo', 'fecha_hora', 'lugar', 'tipo_defensa',
+            'estado', 'calificacion', 'resultado', 'acta_url', 'observaciones',
             'tribunal', 'creado_por_nombre', 'created_at', 'updated_at',
         ]
         read_only_fields = [
             'id', 'proyecto', 'proyecto_titulo', 'tribunal', 'creado_por_nombre',
             'created_at', 'updated_at',
         ]
+
+    def to_representation(self, instance):
+        data = super().to_representation(instance)
+        if not _puede_ver_calificacion(self.context):
+            data['calificacion'] = None
+        return data
 
     def get_tribunal(self, obj):
         relaciones = (
@@ -200,3 +233,34 @@ class DefensaSerializer(serializers.ModelSerializer):
             {'id': rel.docente_id, 'nombre': rel.docente.nombre}
             for rel in relaciones
         ]
+
+
+class FormularioEntregaSerializer(serializers.ModelSerializer):
+    usuario_nombre = serializers.CharField(source='usuario.nombre', read_only=True, default=None)
+
+    class Meta:
+        model = FormularioEntrega
+        fields = [
+            'id', 'formulario', 'rol', 'usuario', 'usuario_nombre', 'link_url',
+            'nombre_archivo', 'estado', 'nota', 'acta_url', 'entregado_el',
+        ]
+        read_only_fields = ['id', 'formulario', 'rol', 'usuario', 'usuario_nombre', 'entregado_el']
+
+
+class FormularioSerializer(serializers.ModelSerializer):
+    entregas = FormularioEntregaSerializer(many=True, read_only=True)
+    completo = serializers.SerializerMethodField()
+    proyecto_titulo = serializers.CharField(source='proyecto.titulo', read_only=True)
+    estudiante_nombre = serializers.CharField(source='proyecto.estudiante.nombre', read_only=True)
+
+    class Meta:
+        model = Formulario
+        fields = [
+            'id', 'proyecto', 'proyecto_titulo', 'estudiante_nombre', 'tipo',
+            'carpeta_url', 'activo', 'entregas', 'completo', 'created_at',
+        ]
+        read_only_fields = fields
+
+    def get_completo(self, obj):
+        entregas = obj.entregas.all()
+        return bool(entregas) and all(e.estado == 'ENTREGADO' for e in entregas)
