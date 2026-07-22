@@ -10,7 +10,7 @@ from apps.notifications.serializers import (
 )
 from apps.notifications.services import notify
 from apps.users.models import Usuario
-from apps.users.permissions import IsAuthenticated, IsDocenteLike
+from apps.users.permissions import ADMIN_ROLES, DOCENTE_ROLES, IsAuthenticated, IsDocenteLike
 
 
 class NotificacionesPagination(PageNumberPagination):
@@ -23,7 +23,11 @@ class NotificacionListView(APIView):
     permission_classes = [IsAuthenticated]
 
     def get(self, request):
-        qs = Notificacion.objects.filter(usuario=request.user).select_related('emisor')
+        enviadas = request.query_params.get('enviadas') == 'true'
+        if enviadas and request.user.rol in DOCENTE_ROLES + ADMIN_ROLES:
+            qs = Notificacion.objects.filter(emisor=request.user).select_related('usuario')
+        else:
+            qs = Notificacion.objects.filter(usuario=request.user).select_related('emisor')
         categoria = request.query_params.get('categoria')
         if categoria:
             qs = qs.filter(categoria=categoria)

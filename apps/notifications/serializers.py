@@ -7,12 +7,15 @@ class NotificacionSerializer(serializers.ModelSerializer):
     emisor_nombre = serializers.CharField(
         source='emisor.nombre', read_only=True, default=None
     )
+    destinatario_nombre = serializers.CharField(
+        source='usuario.nombre', read_only=True, default=None
+    )
 
     class Meta:
         model = Notificacion
         fields = [
             'id', 'titulo', 'mensaje', 'categoria', 'prioridad', 'leido',
-            'link', 'emisor_nombre', 'created_at',
+            'link', 'emisor_nombre', 'destinatario_nombre', 'created_at',
         ]
         read_only_fields = fields
 
