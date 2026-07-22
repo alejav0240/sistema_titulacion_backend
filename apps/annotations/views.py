@@ -1,5 +1,5 @@
 from django.db import transaction
-from django.db.models import Max
+from django.db.models import Max, Q
 from django.utils import timezone
 from rest_framework import status
 from rest_framework.response import Response
@@ -22,13 +22,18 @@ from apps.annotations.serializers import (
 )
 from apps.audit.services import registrar
 from apps.notifications.models import CategoriaNotificacion, Prioridad
-from apps.notifications.services import notify
-from apps.projects.models import Version
+from apps.notifications.services import notify, notify_many
+from apps.projects.models import EstadoProyecto, Version
+from apps.relationships.models import TutorTribunal
+from apps.users.models import Usuario
 from apps.users.permissions import (
+    ADMIN_ROLES,
     IsAuthenticated,
     es_revisor_de,
     puede_ver_proyecto,
 )
+
+REOBSERVACIONES_PARA_ALERTA = 2
 
 
 def get_version_visible(request, pk):
@@ -79,7 +84,12 @@ class VersionAnotacionesView(APIView):
         version = get_version_visible(request, pk)
         if not version:
             return Response(status=status.HTTP_404_NOT_FOUND)
-        anotaciones = version.anotaciones.select_related(
+        # Incluye tanto las anotaciones creadas en esta versión como las
+        # subsanadas aquí (su corrección se dibuja en `version_correccion`,
+        # que puede ser distinta de `version`).
+        anotaciones = Anotacion.objects.filter(
+            Q(version_id=pk) | Q(version_correccion_id=pk)
+        ).select_related(
             'version', 'autor', 'nota_observacion', 'nota_correccion'
         ).order_by('codigo')
         return Response(AnotacionSerializer(anotaciones, many=True).data)
@@ -92,6 +102,12 @@ class VersionAnotacionesView(APIView):
             return Response(
                 {'detail': 'No tienes permisos para anotar esta versión.'},
                 status=status.HTTP_403_FORBIDDEN,
+            )
+        ultima_version = version.proyecto.versiones.order_by('-numero_version').first()
+        if ultima_version and ultima_version.numero_version != version.numero_version:
+            return Response(
+                {'detail': 'Solo se pueden crear observaciones en la última versión del proyecto.'},
+                status=status.HTTP_400_BAD_REQUEST,
             )
 
         serializer = AnotacionCreateSerializer(data=request.data)
@@ -125,6 +141,26 @@ class VersionAnotacionesView(APIView):
         registrar(request.user, 'CREAR', 'anotacion',
                   f'Observación {anotacion.codigo_display} creada en V{version.numero_version}',
                   entidad_id=anotacion.id, proyecto=version.proyecto)
+
+        # Al marcar una observación, el revisor queda automáticamente como
+        # "observó" esta versión, sin necesitar el paso manual aparte.
+        from apps.projects.models import EstadoRevision, EstadoVersion, VersionRevision
+        from apps.projects.views import recalcular_estado_version
+
+        relacion = TutorTribunal.objects.filter(
+            estudiante=version.proyecto.estudiante, docente=request.user, is_active=True,
+        ).first()
+        if relacion:
+            revision, _ = VersionRevision.objects.get_or_create(
+                version=version, revisor=request.user,
+                defaults={'rol_revision': relacion.relacion},
+            )
+            revision.estado = EstadoRevision.OBSERVADO
+            revision.save(update_fields=['estado', 'actualizado_el'])
+            recalcular_estado_version(version)
+        elif request.user.rol in ADMIN_ROLES:
+            version.estado = EstadoVersion.OBSERVADO
+            version.save(update_fields=['estado'])
 
         notify(
             version.proyecto.estudiante,
@@ -209,6 +245,11 @@ class SubsanarView(APIView):
         if anotacion.estado == EstadoAnotacion.APROBADA:
             return Response(
                 {'detail': 'La observación ya fue aprobada.'},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        if anotacion.version.proyecto.estado == EstadoProyecto.CONCLUIDO:
+            return Response(
+                {'detail': 'El proyecto ya está concluido: no se pueden subsanar observaciones.'},
                 status=status.HTTP_400_BAD_REQUEST,
             )
         # La corrección siempre se dibuja en una versión POSTERIOR a la de la
@@ -339,6 +380,7 @@ class ReobservarView(APIView):
         with transaction.atomic():
             anotacion.estado = EstadoAnotacion.PENDIENTE
             anotacion.subsanada_el = None
+            anotacion.veces_reobservada += 1
             anotacion.save()
             AnotacionEvento.objects.create(
                 anotacion=anotacion,
@@ -361,12 +403,27 @@ class ReobservarView(APIView):
             emisor=request.user,
         )
 
+        if anotacion.veces_reobservada >= REOBSERVACIONES_PARA_ALERTA:
+            comite = Usuario.objects.filter(rol__in=ADMIN_ROLES, is_active=True)
+            notify_many(
+                comite,
+                f"La observación {anotacion.codigo_display} de "
+                f"\"{anotacion.version.proyecto.titulo}\" fue reobservada "
+                f"{anotacion.veces_reobservada} veces sin resolverse.",
+                titulo='Alerta: reobservación repetida',
+                categoria=CategoriaNotificacion.OBSERVACION,
+                prioridad=Prioridad.ALTA,
+                link=f"/revision/{anotacion.version_id}",
+                emisor=request.user,
+            )
+
         return Response(AnotacionSerializer(anotacion).data)
 
 
 class ApelarView(APIView):
-    """El estudiante apela una observación con un comentario, sin dibujar ni
-    subir nueva versión. Válida también para versiones antiguas."""
+    """El tutor del estudiante apela una observación con un comentario, sin
+    dibujar ni subir nueva versión. Válida también para versiones antiguas.
+    El estudiante nunca puede apelar (solo su tutor puede)."""
 
     permission_classes = [IsAuthenticated]
 
@@ -374,9 +431,15 @@ class ApelarView(APIView):
         anotacion = get_anotacion_visible(request, pk)
         if not anotacion:
             return Response(status=status.HTTP_404_NOT_FOUND)
-        if anotacion.version.proyecto.estudiante_id != request.user.id:
+        es_tutor = TutorTribunal.objects.filter(
+            estudiante=anotacion.version.proyecto.estudiante,
+            docente=request.user,
+            relacion='TUTOR',
+            is_active=True,
+        ).exists()
+        if not es_tutor:
             return Response(
-                {'detail': 'Solo el estudiante dueño puede apelar.'},
+                {'detail': 'Solo el tutor del estudiante puede apelar.'},
                 status=status.HTTP_403_FORBIDDEN,
             )
         if anotacion.estado == EstadoAnotacion.APROBADA:

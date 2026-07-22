@@ -87,6 +87,9 @@ class Anotacion(models.Model):
         related_name='correcciones_aqui'
     )
     accion_realizada = models.CharField(max_length=255, blank=True)
+    # Cuenta cuántas veces el revisor volvió a observar esta anotación tras una
+    # subsanación/apelación; a partir de 2 se alerta a Director/DTC/Comité.
+    veces_reobservada = models.PositiveIntegerField(default=0)
     creado_el = models.DateTimeField(auto_now_add=True)
     subsanada_el = models.DateTimeField(null=True, blank=True)
     corregido_el = models.DateTimeField(null=True, blank=True)

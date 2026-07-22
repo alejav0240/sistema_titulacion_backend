@@ -35,8 +35,8 @@ class AnotacionSerializer(serializers.ModelSerializer):
         fields = [
             'id', 'codigo', 'codigo_display', 'version', 'version_numero', 'autor', 'autor_nombre',
             'estado', 'severidad', 'accion_a_realizar', 'accion_realizada',
-            'nota_observacion', 'nota_correccion', 'version_correccion', 'creado_el',
-            'subsanada_el', 'corregido_el',
+            'nota_observacion', 'nota_correccion', 'version_correccion', 'veces_reobservada',
+            'creado_el', 'subsanada_el', 'corregido_el',
         ]
         read_only_fields = fields
 
