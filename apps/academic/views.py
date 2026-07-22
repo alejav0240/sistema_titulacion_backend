@@ -86,6 +86,12 @@ class MateriaListCreateView(APIView):
         semestre = request.query_params.get('semestre')
         if semestre:
             qs = qs.filter(semestre=semestre)
+        gestion_anio = request.query_params.get('gestion_anio')
+        if gestion_anio:
+            qs = qs.filter(gestion_anio=gestion_anio)
+        gestion_semestre = request.query_params.get('gestion_semestre')
+        if gestion_semestre:
+            qs = qs.filter(gestion_semestre=gestion_semestre)
         materias = _con_progreso(list(qs))
         return Response(MateriaSerializer(materias, many=True).data)
 
@@ -160,7 +166,9 @@ class MateriaEstudiantesView(APIView):
         inscripciones = materia.estudiantes.select_related('estudiante').prefetch_related(
             Prefetch(
                 'estudiante__proyectos',
-                queryset=ProyectoGrado.objects.exclude(estado='CONCLUIDO').order_by('-created_at'),
+                queryset=ProyectoGrado.objects.exclude(estado='CONCLUIDO')
+                .order_by('-created_at')
+                .prefetch_related('matrices', 'formularios__entregas'),
                 to_attr='_proyectos_prefetch',
             )
         )

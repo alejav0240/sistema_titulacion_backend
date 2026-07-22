@@ -82,11 +82,15 @@ class InscripcionSerializer(serializers.ModelSerializer):
         p = proyectos[0] if proyectos else None
         if not p:
             return None
+        from apps.projects.serializers import FormularioSerializer, MatrizConsistenciaSerializer
         return {
             'id': p.id,
             'titulo': p.titulo,
+            'etapa': p.etapa,
             'estado_aprobacion': p.estado_aprobacion,
             'motivo_rechazo': p.motivo_rechazo,
+            'matrices': MatrizConsistenciaSerializer(p.matrices.all(), many=True).data,
+            'formularios': FormularioSerializer(p.formularios.all(), many=True).data,
         }
 
     def validate_estudiante(self, value):
