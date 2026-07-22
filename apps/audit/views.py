@@ -34,6 +34,9 @@ class LogActividadView(APIView):
         entidad = request.query_params.get('entidad')
         if entidad:
             qs = qs.filter(entidad=entidad)
+        proyecto = request.query_params.get('proyecto')
+        if proyecto:
+            qs = qs.filter(proyecto_id=proyecto)
         try:
             limit = min(int(request.query_params.get('limit', 20)), 100)
         except ValueError:

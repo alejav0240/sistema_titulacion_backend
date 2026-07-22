@@ -65,12 +65,9 @@ class StudentDashboardView(APIView):
     permission_classes = [IsEstudiante]
 
     def get(self, request):
-        proyecto = (
-            proyectos_para(request.user)
-            .exclude(estado=EstadoProyecto.CONCLUIDO)
-            .order_by('-created_at')
-            .first()
-        )
+        # Un proyecto CONCLUIDO se sigue mostrando (en modo lectura en el
+        # frontend) en vez de ocultarse como si no existiera.
+        proyecto = proyectos_para(request.user).order_by('-created_at').first()
 
         relaciones = TutorTribunal.objects.filter(
             estudiante=request.user, is_active=True
@@ -83,11 +80,18 @@ class StudentDashboardView(APIView):
             r.docente.nombre for r in relaciones if r.relacion == TipoRelacion.TRIBUNAL
         ]
 
+        materias = list(
+            EstudiantesMateria.objects.filter(estudiante=request.user)
+            .select_related('materia')
+            .values_list('materia__nombre', flat=True)
+        )
+
         data = {
             'proyecto': None,
             'progreso': 0,
             'tutor': tutor,
             'tribunal': tribunal,
+            'materias': materias,
             'versiones': [],
             'observaciones': [],
             'proximos_eventos': proximos_eventos(request.user),
