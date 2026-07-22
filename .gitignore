@@ -60,3 +60,6 @@ logs/
 *.log
 __pycache__/
 *.pyc
+
+# Credenciales de prueba (netamente locales, nunca subir)
+CREDENCIALES_DEMO.md
